@@ -62,7 +62,7 @@ local app
   -> TTC server (one listener)
      -> handle: inspect first record
         -> sni : shared key -> restore original hello -> target
-        -> full: ALPN ttc-full/1 -> TLS -> ReadSetup -> target
+        -> full: SNI=server_name, ALPN=http/1.1 -> TLS -> ReadSetup -> target
         -> obfs: marker + sealed setup -> target
      -> raw relay after the first record (sni/obfs) or inside TLS (full)
 ```
@@ -85,7 +85,7 @@ local app
 - The server must rebuild the original ClientHello **byte-identically** for the TLS transcript to validate. `buildSNI` does a self-check (`RestoreSNI` result must equal the input) and falls back to obfs/full when it cannot.
 - `server_name` is the TTC server's domain and must match on client and server. It is the full tunnel's outer TLS SNI/certificate name and the sni mask suffix: visible SNI is `<token>.<server_name>`. It should resolve to the server (wildcard DNS) for active-probe resistance.
 - Authentication is a single shared password (trojan-style); there are no usernames. The same key is used for the sni token, obfs frame and full setup block.
-- `full` uses ALPN `ttc-full/1` and `wire.WriteSetup` / `wire.ReadSetup` for the sealed setup block.
+- `full` uses an ordinary `http/1.1` ALPN and is recognised by SNI == `server_name` (no custom protocol name on the wire); `wire.WriteSetup` / `wire.ReadSetup` handle the sealed setup block.
 - `internal/wire` owns the setup block, SNI token, address encoding, and AES-256-GCM helpers. `internal/hello` owns ClientHello parse/rebuild, SNI/ALPN/`supported_versions`, and exact SNI restoration.
 - TLS versions 1.1/1.2/1.3 are considered camouflage-eligible; older/unknown versions go to `full`.
 

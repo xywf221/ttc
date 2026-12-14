@@ -18,8 +18,9 @@ import (
 const (
 	// Magic marks the start of a setup block.
 	Magic = "TTC1"
-	// FullALPN is the ALPN protocol used by the fully-encrypted transport.
-	FullALPN = "ttc-full/1"
+	// FullALPN is the ALPN advertised by the full transport. It is an
+	// ordinary http/1.1 so the outer handshake does not look distinctive.
+	FullALPN = "http/1.1"
 
 	// ModeObfs: the original ClientHello is sealed as the body of a bogus
 	// handshake record.

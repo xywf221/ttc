@@ -11,8 +11,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xywf221/ttc/internal/hello"
@@ -147,7 +147,9 @@ func (s *Server) handle(c net.Conn) {
 				}
 			}
 		}
-		if slices.Contains(ch.ALPN, wire.FullALPN) {
+		// Full mode uses an ordinary http/1.1 ALPN, so a valid ClientHello
+		// is recognised by SNI == server_name instead of a custom ALPN.
+		if ch.SNI == "" || strings.EqualFold(strings.TrimSuffix(ch.SNI, "."), s.cfg.ServerName) {
 			s.handleFull(c, br)
 			return
 		}

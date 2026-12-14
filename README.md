@@ -64,7 +64,7 @@ HTTP 代理在这里确实有优势：`CONNECT` 本身就是隧道语义，客�
 
 `server_name` 是 TTC 服务器的域名，同时承担两个作用：
 
-1. **full 隧道**：客户端连接到 `server` 后，外层 TLS 的 SNI 和证书校验名就是 `server_name`；用自签名证书时配合 `pin` 校验。
+1. **full 隧道**：客户端连接到 `server` 后，外层 TLS 的 SNI 和证书校验名就是 `server_name`；用自签名证书时配合 `pin` 校验。服务端也靠这个 SNI 识别 full 握手——ALPN 是普通的 `http/1.1`，没有自定义协议名。
 2. **sni 伪装**：可见 SNI 变成 `<加密 token>.<server_name>`。例如：
 
 ```
@@ -200,9 +200,9 @@ curl -x http://127.0.0.1:1080    http://example.com
   ```
 
   整个块用该密钥加密，时间戳允许 ±300 秒。
-- `full`：ALPN 固定为 `ttc-full/1`；TLS 应用数据最前面是
+- `full`：外层 TLS 的 ALPN 是普通的 `http/1.1`，不暴露自定义协议名；服务端用 `SNI == server_name` 识别 full 握手，然后校验 `TTC1` setup 块。TLS 应用数据最前面是
   `"TTC1" | blobLen(2) | 密文`。
-- `sni`：可见 SNI 形如 `<b32 标签...>.<mask>`；token 标签是
+- `sni`：可见 SNI 形如 `<b32 标签...>.<server_name>`；token 标签是
   `base32(AES-GCM(目标地址, 时间戳, 原始 SNI, 标志位))`。服务端用共享密钥解密 token，然后用原始 SNI 重建 ClientHello 并转发。不引入任何私有扩展。
 - `obfs`：record type 仍为 `22`，body 为
   `0x00 | 密文`，长度字段同步调整；body 无法被解析成合法 ClientHello。
