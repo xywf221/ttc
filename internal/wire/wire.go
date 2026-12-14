@@ -124,9 +124,8 @@ func Open(k *psk.Key, blob []byte) (*Setup, error) {
 	return s, nil
 }
 
-// WriteSetup writes "TTC1", the user name and a length-prefixed setup block
-// (used by ModeFull).
-func WriteSetup(w io.Writer, k *psk.Key, user string, s *Setup) error {
+// WriteSetup writes a length-prefixed setup block (used by ModeFull).
+func WriteSetup(w io.Writer, k *psk.Key, s *Setup) error {
 	blob, err := Seal(k, s)
 	if err != nil {
 		return err
@@ -134,50 +133,33 @@ func WriteSetup(w io.Writer, k *psk.Key, user string, s *Setup) error {
 	if len(blob) == 0 || len(blob) > maxSetup {
 		return errors.New("ttc/wire: setup block too large")
 	}
-	if user == "" || len(user) > 255 {
-		return errors.New("ttc/wire: bad user name")
+	hdr := make([]byte, 6)
+	copy(hdr, Magic)
+	binary.BigEndian.PutUint16(hdr[4:], uint16(len(blob)))
+	if _, err := w.Write(append(hdr, blob...)); err != nil {
+		return err
 	}
-	hdr := make([]byte, 0, 5+len(user)+2+len(blob))
-	hdr = append(hdr, Magic...)
-	hdr = append(hdr, byte(len(user)))
-	hdr = append(hdr, user...)
-	hdr = append(hdr, byte(len(blob)>>8), byte(len(blob)))
-	hdr = append(hdr, blob...)
-	_, err = w.Write(hdr)
-	return err
+	return nil
 }
 
-// ReadSetup reads the user name and sealed setup block written by WriteSetup.
-// The caller looks up the per-user key and calls Open.
-func ReadSetup(r io.Reader) (string, []byte, error) {
-	hdr := make([]byte, 5)
+// ReadSetup reads a setup block written by WriteSetup.
+func ReadSetup(r io.Reader, k *psk.Key) (*Setup, error) {
+	hdr := make([]byte, 6)
 	if _, err := io.ReadFull(r, hdr); err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	if string(hdr[:4]) != Magic {
-		return "", nil, errors.New("ttc/wire: bad magic")
+		return nil, errors.New("ttc/wire: bad magic")
 	}
-	ulen := int(hdr[4])
-	if ulen == 0 {
-		return "", nil, errors.New("ttc/wire: empty user")
-	}
-	user := make([]byte, ulen)
-	if _, err := io.ReadFull(r, user); err != nil {
-		return "", nil, err
-	}
-	var lb [2]byte
-	if _, err := io.ReadFull(r, lb[:]); err != nil {
-		return "", nil, err
-	}
-	n := int(binary.BigEndian.Uint16(lb[:]))
+	n := int(binary.BigEndian.Uint16(hdr[4:]))
 	if n == 0 || n > maxSetup {
-		return "", nil, errors.New("ttc/wire: bad setup length")
+		return nil, errors.New("ttc/wire: bad setup length")
 	}
-	blob := make([]byte, n)
-	if _, err := io.ReadFull(r, blob); err != nil {
-		return "", nil, err
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
 	}
-	return string(user), blob, nil
+	return Open(k, buf)
 }
 
 func encodeAddr(host string, port int) ([]byte, error) {
@@ -320,26 +302,19 @@ func parseSNIToken(b []byte) (*SNIToken, error) {
 	return t, nil
 }
 
-// BuildSNIName encodes the user and t and places them in front of mask, e.g.
-// "<b32(user)>.<b32>.<b32>.www.example.com". The result is a valid DNS name
-// no longer than 253 bytes, with every label at most 63 bytes.
-func BuildSNIName(k *psk.Key, user string, t *SNIToken, mask string) (string, error) {
+// BuildSNIName encodes t and places it in front of mask, e.g.
+// "<b32>.<b32>.www.example.com". The result is a valid DNS name no longer
+// than 253 bytes, with every label at most 63 bytes.
+func BuildSNIName(k *psk.Key, t *SNIToken, mask string) (string, error) {
 	mask = normalizeMask(mask)
 	if mask == "" {
 		return "", errors.New("ttc/wire: empty mask domain")
-	}
-	if user == "" {
-		return "", errors.New("ttc/wire: empty user")
-	}
-	ub := []byte(user)
-	if len(ub) > 39 { // 39 bytes -> 63 base32 characters
-		return "", errors.New("ttc/wire: user name too long for sni")
 	}
 	plain, err := t.marshal()
 	if err != nil {
 		return "", err
 	}
-	labels := []string{b32.EncodeToString(ub)}
+	var labels []string
 	enc := b32.EncodeToString(k.Seal(plain))
 	for len(enc) > 63 {
 		labels = append(labels, enc[:63])
@@ -355,35 +330,7 @@ func BuildSNIName(k *psk.Key, user string, t *SNIToken, mask string) (string, er
 	return name, nil
 }
 
-// SplitSNIName divides a name built by BuildSNIName into the user name and
-// the token name (which still ends with the mask suffix).
-func SplitSNIName(name, mask string) (string, string, error) {
-	mask = normalizeMask(mask)
-	if mask == "" {
-		return "", "", errors.New("ttc/wire: empty mask domain")
-	}
-	name = strings.ToLower(strings.TrimSuffix(name, "."))
-	suffix := "." + mask
-	if !strings.HasSuffix(name, suffix) || len(name) == len(suffix) {
-		return "", "", errors.New("ttc/wire: not a ttc sni name")
-	}
-	mid := name[:len(name)-len(suffix)]
-	parts := strings.Split(mid, ".")
-	if len(parts) < 2 {
-		return "", "", errors.New("ttc/wire: sni name has no user")
-	}
-	if parts[0] == "" || len(parts[0]) > 63 {
-		return "", "", errors.New("ttc/wire: bad user label")
-	}
-	ub, err := b32.DecodeString(parts[0])
-	if err != nil || len(ub) == 0 {
-		return "", "", errors.New("ttc/wire: bad user label")
-	}
-	return string(ub), strings.Join(parts[1:], ".") + "." + mask, nil
-}
-
-// OpenSNIName validates and decodes a token name produced by BuildSNIName
-// (with the user label already removed).
+// OpenSNIName validates and decodes a token name produced by BuildSNIName.
 func OpenSNIName(k *psk.Key, name, mask string) (*SNIToken, error) {
 	mask = normalizeMask(mask)
 	if mask == "" {
@@ -422,24 +369,4 @@ func OpenSNIName(k *psk.Key, name, mask string) (*SNIToken, error) {
 
 func normalizeMask(mask string) string {
 	return strings.Trim(strings.ToLower(strings.TrimSpace(mask)), ".")
-}
-
-// AppendUserPrefix appends a 1-byte length and the user name.
-func AppendUserPrefix(dst []byte, user string) ([]byte, error) {
-	if user == "" || len(user) > 255 {
-		return nil, errors.New("ttc/wire: bad user name")
-	}
-	return append(append(dst, byte(len(user))), user...), nil
-}
-
-// CutUserPrefix splits a 1-byte length and user name from b.
-func CutUserPrefix(b []byte) (string, []byte, error) {
-	if len(b) < 1 {
-		return "", nil, errors.New("ttc/wire: short user prefix")
-	}
-	n := int(b[0])
-	if n == 0 || len(b) < 1+n {
-		return "", nil, errors.New("ttc/wire: bad user prefix")
-	}
-	return string(b[1 : 1+n]), b[1+n:], nil
 }

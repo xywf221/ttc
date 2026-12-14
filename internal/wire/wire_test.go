@@ -59,17 +59,10 @@ func TestStaleSetup(t *testing.T) {
 func TestReadWriteSetup(t *testing.T) {
 	key, _ := psk.Derive("secret")
 	var buf bytes.Buffer
-	if err := WriteSetup(&buf, key, "alice", &Setup{Mode: ModeFull, Host: "example.com", Port: 443, TS: time.Now().Unix()}); err != nil {
+	if err := WriteSetup(&buf, key, &Setup{Mode: ModeFull, Host: "example.com", Port: 443, TS: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
-	user, blob, err := ReadSetup(&buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if user != "alice" {
-		t.Fatalf("user = %q", user)
-	}
-	got, err := Open(key, blob)
+	got, err := ReadSetup(&buf, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +79,7 @@ func TestSNINameRoundTrip(t *testing.T) {
 		TS:   time.Now().Unix(),
 		SNI:  "real.example",
 	}
-	name, err := BuildSNIName(key, "alice", tok, "www.mask.test")
+	name, err := BuildSNIName(key, tok, "www.mask.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,14 +94,7 @@ func TestSNINameRoundTrip(t *testing.T) {
 			t.Fatalf("bad label %q", label)
 		}
 	}
-	user, tokenName, err := SplitSNIName(name, "www.mask.test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if user != "alice" {
-		t.Fatalf("user = %q", user)
-	}
-	got, err := OpenSNIName(key, tokenName, "www.mask.test")
+	got, err := OpenSNIName(key, name, "www.mask.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,37 +105,26 @@ func TestSNINameRoundTrip(t *testing.T) {
 
 func TestSNINameCaseInsensitive(t *testing.T) {
 	key, _ := psk.Derive("secret")
-	name, err := BuildSNIName(key, "alice", &SNIToken{Host: "1.2.3.4", Port: 443, TS: time.Now().Unix()}, "www.Mask.Test")
+	name, err := BuildSNIName(key, &SNIToken{Host: "1.2.3.4", Port: 443, TS: time.Now().Unix()}, "www.Mask.Test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, tokenName, err := SplitSNIName(strings.ToUpper(name), "WWW.MASK.TEST")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if user != "alice" {
-		t.Fatalf("user = %q", user)
-	}
-	if _, err := OpenSNIName(key, tokenName, "WWW.MASK.TEST"); err != nil {
+	if _, err := OpenSNIName(key, strings.ToUpper(name), "WWW.MASK.TEST"); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestSNINameRejects(t *testing.T) {
 	key, _ := psk.Derive("secret")
-	name, err := BuildSNIName(key, "alice", &SNIToken{Host: "1.2.3.4", Port: 443, TS: time.Now().Unix(), SNI: "a.example"}, "www.mask.test")
+	name, err := BuildSNIName(key, &SNIToken{Host: "1.2.3.4", Port: 443, TS: time.Now().Unix(), SNI: "a.example"}, "www.mask.test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := SplitSNIName(name, "other.example"); err == nil {
+	if _, err := OpenSNIName(key, name, "other.example"); err == nil {
 		t.Fatal("wrong mask accepted")
 	}
-	_, tokenName, err := SplitSNIName(name, "www.mask.test")
-	if err != nil {
-		t.Fatal(err)
-	}
 	other, _ := psk.Derive("other")
-	if _, err := OpenSNIName(other, tokenName, "www.mask.test"); err == nil {
+	if _, err := OpenSNIName(other, name, "www.mask.test"); err == nil {
 		t.Fatal("wrong key accepted")
 	}
 	if _, err := OpenSNIName(key, "plain.www.mask.test", "www.mask.test"); err == nil {
@@ -157,27 +132,7 @@ func TestSNINameRejects(t *testing.T) {
 	}
 
 	long := &SNIToken{Host: "target.example", Port: 443, TS: time.Now().Unix(), SNI: strings.Repeat("a", 250)}
-	if _, err := BuildSNIName(key, "alice", long, "www.mask.test"); err == nil {
+	if _, err := BuildSNIName(key, long, "www.mask.test"); err == nil {
 		t.Fatal("oversized name accepted")
-	}
-	if _, err := BuildSNIName(key, strings.Repeat("u", 40), &SNIToken{Host: "1.2.3.4", Port: 443, TS: time.Now().Unix()}, "www.mask.test"); err == nil {
-		t.Fatal("oversized user accepted")
-	}
-}
-
-func TestUserPrefix(t *testing.T) {
-	b, err := AppendUserPrefix([]byte{9}, "alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	user, rest, err := CutUserPrefix(b[1:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if user != "alice" || len(rest) != 0 {
-		t.Fatalf("user=%q rest=%v", user, rest)
-	}
-	if _, err := AppendUserPrefix(nil, ""); err == nil {
-		t.Fatal("empty user accepted")
 	}
 }

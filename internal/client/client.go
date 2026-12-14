@@ -31,7 +31,6 @@ import (
 // Config controls a client Proxy.
 type Config struct {
 	Server   string // remote TTC server, host:port
-	User     string // user name, default "default"
 	Password string
 
 	// Mode is auto, full, sni or obfs. auto sends TLS streams through the
@@ -39,11 +38,10 @@ type Config struct {
 	Mode string
 	// TLSMode chooses the camouflage used for TLS streams: sni or obfs.
 	TLSMode string
-	// MaskDomain is the benign parent domain that the sni token hides
-	// under: the visible SNI is <user>.<token>.<MaskDomain>.
-	MaskDomain string
-
-	ServerName string // TLS name for the full tunnel
+	// ServerName is the TTC server's domain. It is the outer TLS SNI and
+	// certificate name for the full tunnel, and the visible SNI suffix for
+	// sni: <token>.<ServerName>. It should match the server's server_name.
+	ServerName string
 	PinSHA256  string // optional certificate pin (hex SHA-256)
 	Insecure   bool   // skip certificate verification for the full tunnel
 
@@ -76,9 +74,6 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.Server == "" {
 		return nil, errors.New("ttc-client: server is required")
 	}
-	if cfg.User == "" {
-		cfg.User = "default"
-	}
 	if cfg.Password == "" {
 		return nil, errors.New("ttc-client: password is required")
 	}
@@ -96,8 +91,15 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.TLSMode != "sni" && cfg.TLSMode != "obfs" {
 		return nil, fmt.Errorf("ttc-client: unknown tls mode %q", cfg.TLSMode)
 	}
-	if cfg.TLSMode == "sni" && cfg.MaskDomain == "" {
-		// Nothing to rewrite: fall back to handshake obfuscation.
+	if cfg.ServerName == "" {
+		// Derive the name from a hostname in Server; an IP stays empty and
+		// disables sni (there is no mask suffix), falling back to obfs.
+		if h, _, err := net.SplitHostPort(cfg.Server); err == nil && net.ParseIP(h) == nil {
+			cfg.ServerName = h
+		}
+	}
+	if cfg.TLSMode == "sni" && cfg.ServerName == "" {
+		// Nothing to hide the token under: use handshake obfuscation.
 		cfg.TLSMode = "obfs"
 	}
 	if cfg.Timeout <= 0 {
@@ -459,7 +461,7 @@ func (p *Proxy) open(c net.Conn, br *bufio.Reader, host string, port int, forced
 		}
 	}
 	if ch != nil {
-		p.log.Debug("tls detected", "target", target, "version", ch.VersionName(), "user", p.cfg.User)
+		p.log.Debug("tls detected", "target", target, "version", ch.VersionName())
 	}
 
 	if mode == "full" {
@@ -471,7 +473,7 @@ func (p *Proxy) open(c net.Conn, br *bufio.Reader, host string, port int, forced
 		p.log.Debug("camouflage failed, using full tunnel", "target", target, "mode", mode, "err", err)
 		return p.startFullLogged(host, port, fullReader)
 	}
-	p.log.Debug("tunnel established", "target", target, "transport", mode, "user", p.cfg.User)
+	p.log.Debug("tunnel established", "target", target, "transport", mode)
 	return remote, br, nil
 }
 
@@ -482,8 +484,7 @@ func (p *Proxy) startFullLogged(host string, port int, clientReader io.Reader) (
 	}
 	p.log.Debug("tunnel established",
 		"target", net.JoinHostPort(host, strconv.Itoa(port)),
-		"transport", "full",
-		"user", p.cfg.User)
+		"transport", "full")
 	return remote, clientReader, nil
 }
 
@@ -568,7 +569,7 @@ func (p *Proxy) startFull(host string, port int) (net.Conn, error) {
 		Port: port,
 		TS:   time.Now().Unix(),
 	}
-	if err := wire.WriteSetup(tc, p.key, p.cfg.User, setup); err != nil {
+	if err := wire.WriteSetup(tc, p.key, setup); err != nil {
 		_ = tc.Close()
 		return nil, err
 	}
@@ -612,8 +613,8 @@ func (p *Proxy) startCamouflage(rec []byte, ch *hello.ClientHello, host string, 
 // SNI travel in a short encrypted token inside the visible name. No extra
 // extension is added, so the record keeps its original shape.
 func (p *Proxy) buildSNI(rec []byte, ch *hello.ClientHello, host string, port int) ([]byte, error) {
-	if p.cfg.MaskDomain == "" {
-		return nil, errors.New("ttc-client: sni mode without a mask domain")
+	if p.cfg.ServerName == "" {
+		return nil, errors.New("ttc-client: sni mode without server_name")
 	}
 	tok := &wire.SNIToken{
 		Host:       host,
@@ -622,7 +623,7 @@ func (p *Proxy) buildSNI(rec []byte, ch *hello.ClientHello, host string, port in
 		SNI:        ch.SNI,
 		NoExtBlock: !ch.HasExtensionBlock(),
 	}
-	name, err := wire.BuildSNIName(p.key, p.cfg.User, tok, p.cfg.MaskDomain)
+	name, err := wire.BuildSNIName(p.key, tok, p.cfg.ServerName)
 	if err != nil {
 		return nil, err
 	}
@@ -664,12 +665,8 @@ func (p *Proxy) buildObfs(rec []byte, host string, port int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 0x00 marker, then the user name, then the sealed ClientHello.
-	body, err := wire.AppendUserPrefix([]byte{0}, p.cfg.User)
-	if err != nil {
-		return nil, err
-	}
-	body = append(body, blob...)
+	// 0x00 marker, then the sealed ClientHello.
+	body := append([]byte{0}, blob...)
 	if len(body) > hello.MaxRecord {
 		return nil, errors.New("ttc-client: hello too large for obfs")
 	}

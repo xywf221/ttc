@@ -2,7 +2,6 @@ package main
 
 import (
 	"log/slog"
-	"sort"
 	"time"
 
 	"github.com/alecthomas/kong"
@@ -17,17 +16,15 @@ type cli struct {
 }
 
 type fileConfig struct {
-	Listen     string            `json:"listen"`
-	Users      map[string]string `json:"users"`
-	Password   string            `json:"password"`
-	Cert       string            `json:"cert"`
-	Key        string            `json:"key"`
-	ServerName string            `json:"server_name"`
-	MaskDomain string            `json:"mask_domain"`
-	Fallback   string            `json:"fallback"`
-	Timeout    config.Duration   `json:"timeout"`
-	LogLevel   string            `json:"log_level"`
-	LogFormat  string            `json:"log_format"`
+	Listen     string          `json:"listen"`
+	Password   string          `json:"password"`
+	Cert       string          `json:"cert"`
+	Key        string          `json:"key"`
+	ServerName string          `json:"server_name"`
+	Fallback   string          `json:"fallback"`
+	Timeout    config.Duration `json:"timeout"`
+	LogLevel   string          `json:"log_level"`
+	LogFormat  string          `json:"log_format"`
 }
 
 func defaultFile() fileConfig {
@@ -61,24 +58,12 @@ func run(path string) error {
 	}
 	slog.SetDefault(logger)
 
-	names := make([]string, 0, len(f.Users))
-	for name := range f.Users {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	users := make([]server.User, 0, len(names))
-	for _, name := range names {
-		users = append(users, server.User{Name: name, Password: f.Users[name]})
-	}
-
 	s, err := server.New(server.Config{
 		Listen:     f.Listen,
-		Users:      users,
 		Password:   f.Password,
 		CertFile:   f.Cert,
 		KeyFile:    f.Key,
 		ServerName: f.ServerName,
-		MaskDomain: f.MaskDomain,
 		Fallback:   f.Fallback,
 		Timeout:    f.Timeout.Std(),
 		Logger:     logger,
@@ -87,14 +72,9 @@ func run(path string) error {
 		return err
 	}
 
-	count := len(users)
-	if count == 0 && f.Password != "" {
-		count = 1
-	}
 	logger.Info("server starting",
 		"listen", f.Listen,
-		"users", count,
-		"mask_domain", f.MaskDomain,
+		"server_name", f.ServerName,
 		"fallback", f.Fallback,
 	)
 	logger.Info("certificate", "sha256", s.Fingerprint())

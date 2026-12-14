@@ -16,7 +16,7 @@ func frameProxy(t *testing.T) *Proxy {
 		Password:   "secret",
 		Mode:       "auto",
 		TLSMode:    "sni",
-		MaskDomain: "mask.example",
+		ServerName: "mask.example",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -74,14 +74,7 @@ func TestBuildSNIFrame(t *testing.T) {
 		t.Fatalf("extension count changed: %d -> %d", extCount, len(mod.Extensions))
 	}
 
-	user, tokenName, err := wire.SplitSNIName(mod.SNI, "mask.example")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if user != "default" {
-		t.Fatalf("user = %q", user)
-	}
-	tok, err := wire.OpenSNIName(p.key, tokenName, "mask.example")
+	tok, err := wire.OpenSNIName(p.key, mod.SNI, "mask.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,14 +115,7 @@ func TestBuildSNIWithoutExtensions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, tokenName, err := wire.SplitSNIName(mod.SNI, "mask.example")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if user != "default" {
-		t.Fatalf("user = %q", user)
-	}
-	tok, err := wire.OpenSNIName(p.key, tokenName, "mask.example")
+	tok, err := wire.OpenSNIName(p.key, mod.SNI, "mask.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,14 +145,7 @@ func TestBuildObfsFrame(t *testing.T) {
 	if _, err := hello.ParseRecord(out); err == nil {
 		t.Fatal("obfs frame parses as a ClientHello")
 	}
-	user, blob, err := wire.CutUserPrefix(out[6:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if user != "default" {
-		t.Fatalf("user = %q", user)
-	}
-	setup, err := wire.Open(p.key, blob)
+	setup, err := wire.Open(p.key, out[6:])
 	if err != nil {
 		t.Fatal(err)
 	}

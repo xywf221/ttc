@@ -24,11 +24,9 @@ type cli struct {
 type fileConfig struct {
 	Listen         string          `json:"listen"`
 	Server         string          `json:"server"`
-	User           string          `json:"user"`
 	Password       string          `json:"password"`
 	Mode           string          `json:"mode"`
 	TLSMode        string          `json:"tls_mode"`
-	MaskDomain     string          `json:"mask_domain"`
 	ServerName     string          `json:"server_name"`
 	Pin            string          `json:"pin"`
 	Insecure       bool            `json:"insecure"`
@@ -44,7 +42,6 @@ type fileConfig struct {
 func defaultFile() fileConfig {
 	return fileConfig{
 		Listen:         "127.0.0.1:1080",
-		User:           "default",
 		Mode:           "auto",
 		TLSMode:        "sni",
 		Timeout:        config.Duration(10 * time.Second),
@@ -78,8 +75,8 @@ func run(path string) error {
 	}
 	slog.SetDefault(logger)
 
-	if (f.Mode == "auto" || f.Mode == "sni") && f.TLSMode == "sni" && f.MaskDomain == "" {
-		logger.Warn("mask_domain is empty; using obfs instead of sni")
+	if (f.Mode == "auto" || f.Mode == "sni") && f.TLSMode == "sni" && f.ServerName == "" {
+		logger.Warn("server_name is empty; using obfs instead of sni")
 		f.TLSMode = "obfs"
 	}
 	if f.Listen == "" {
@@ -88,11 +85,9 @@ func run(path string) error {
 
 	p, err := client.New(client.Config{
 		Server:         f.Server,
-		User:           f.User,
 		Password:       f.Password,
 		Mode:           f.Mode,
 		TLSMode:        f.TLSMode,
-		MaskDomain:     f.MaskDomain,
 		ServerName:     f.ServerName,
 		PinSHA256:      f.Pin,
 		Insecure:       f.Insecure,
@@ -110,7 +105,6 @@ func run(path string) error {
 	logger.Info("client starting",
 		"listen", f.Listen,
 		"server", f.Server,
-		"user", f.User,
 		"mode", f.Mode,
 		"tls_mode", f.TLSMode,
 	)

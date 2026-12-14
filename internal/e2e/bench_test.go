@@ -30,8 +30,7 @@ func benchServer(b *testing.B) string {
 	}
 	s, err := server.New(server.Config{
 		Password:   "secret",
-		ServerName: "localhost",
-		MaskDomain: "www.mask.test",
+		ServerName: "www.mask.test",
 		Timeout:    10 * time.Second,
 	})
 	if err != nil {
@@ -187,8 +186,7 @@ func benchThroughput(b *testing.B, mode string) {
 			Password:       "secret",
 			Mode:           mode,
 			TLSMode:        "sni",
-			MaskDomain:     "www.mask.test",
-			ServerName:     "localhost",
+			ServerName:     "www.mask.test",
 			Insecure:       true,
 			Timeout:        10 * time.Second,
 			SniffCacheSize: 1024,
@@ -234,8 +232,7 @@ func benchHandshake(b *testing.B, mode string) {
 			Password:       "secret",
 			Mode:           mode,
 			TLSMode:        "sni",
-			MaskDomain:     "www.mask.test",
-			ServerName:     "localhost",
+			ServerName:     "www.mask.test",
 			Insecure:       true,
 			Timeout:        10 * time.Second,
 			SniffCacheSize: 1024,
@@ -269,8 +266,7 @@ func benchmarkAutoThroughput(b *testing.B, useCache bool) {
 		Password:       "secret",
 		Mode:           "auto",
 		TLSMode:        "sni",
-		MaskDomain:     "www.mask.test",
-		ServerName:     "localhost",
+		ServerName:     "www.mask.test",
 		Insecure:       true,
 		Timeout:        10 * time.Second,
 		SniffPorts:     "443", // the origin is on an ephemeral port

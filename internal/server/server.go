@@ -21,32 +21,22 @@ import (
 	"github.com/xywf221/ttc/internal/wire"
 )
 
-// User is one account on the server.
-type User struct {
-	Name     string
-	Password string
-}
-
 // Config controls a Server.
 type Config struct {
 	Listen string
 
-	// Users is the account list. Password is a single-user convenience and
-	// is ignored when Users is non-empty.
-	Users    []User
+	// Password is the single shared secret (trojan-style).
 	Password string
 
-	CertFile   string
-	KeyFile    string
-	ServerName string // used for the generated self-signed certificate
-
-	// MaskDomain is the benign parent domain that the sni token hides
-	// under: the visible SNI is <user>.<token>.<MaskDomain>. It must match
-	// the client's mask_domain. Empty disables sni mode.
-	MaskDomain string
+	CertFile string
+	KeyFile  string
+	// ServerName is the TTC server's domain: the expected mask suffix for
+	// sni (<token>.<ServerName>) and the name used for the generated
+	// self-signed certificate. It must match the client's server_name.
+	ServerName string
 
 	// Fallback is an optional host:port for unauthenticated ClientHellos.
-	// Point it at a real web server so active probes see a valid TLS site.
+	// Point it at a real TLS server so active probes see a valid site.
 	Fallback string
 
 	Timeout time.Duration
@@ -55,14 +45,14 @@ type Config struct {
 
 // Server is a TTC server.
 type Server struct {
-	cfg   Config
-	users map[string]*psk.Key
-	tls   *tls.Config
-	fp    string
-	log   *slog.Logger
+	cfg Config
+	key *psk.Key
+	tls *tls.Config
+	fp  string
+	log *slog.Logger
 }
 
-// New loads the certificate, derives the per-user keys and prepares the server.
+// New loads the certificate, derives the key and prepares the server.
 func New(cfg Config) (*Server, error) {
 	if cfg.Listen == "" {
 		cfg.Listen = ":443"
@@ -73,7 +63,10 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
 	}
-	users, err := buildUsers(cfg)
+	if cfg.Password == "" {
+		return nil, errors.New("ttc-server: password is required")
+	}
+	key, err := psk.Derive(cfg.Password)
 	if err != nil {
 		return nil, err
 	}
@@ -91,41 +84,12 @@ func New(cfg Config) (*Server, error) {
 		NextProtos:   []string{wire.FullALPN},
 	}
 	return &Server{
-		cfg:   cfg,
-		users: users,
-		tls:   tc,
-		fp:    fp,
-		log:   lg,
+		cfg: cfg,
+		key: key,
+		tls: tc,
+		fp:  fp,
+		log: lg,
 	}, nil
-}
-
-func buildUsers(cfg Config) (map[string]*psk.Key, error) {
-	list := cfg.Users
-	if len(list) == 0 {
-		if cfg.Password == "" {
-			return nil, errors.New("ttc-server: no users configured")
-		}
-		list = []User{{Name: "default", Password: cfg.Password}}
-	}
-	users := make(map[string]*psk.Key, len(list))
-	for _, u := range list {
-		if u.Name == "" || u.Password == "" {
-			return nil, errors.New("ttc-server: user name and password are required")
-		}
-		if len(u.Name) > 39 {
-			// The sni transport puts the name in one DNS label.
-			return nil, fmt.Errorf("ttc-server: user %q is too long (max 39 bytes)", u.Name)
-		}
-		if _, dup := users[u.Name]; dup {
-			return nil, fmt.Errorf("ttc-server: duplicate user %q", u.Name)
-		}
-		key, err := psk.Derive(u.Password)
-		if err != nil {
-			return nil, err
-		}
-		users[u.Name] = key
-	}
-	return users, nil
 }
 
 // Fingerprint is the SHA-256 of the server certificate (hex).
@@ -151,11 +115,6 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 }
 
-func (s *Server) key(user string) (*psk.Key, bool) {
-	k, ok := s.users[user]
-	return k, ok
-}
-
 func (s *Server) handle(c net.Conn) {
 	defer c.Close()
 	br := bufio.NewReaderSize(c, 64*1024)
@@ -177,20 +136,14 @@ func (s *Server) handle(c net.Conn) {
 
 	ch, perr := hello.ParseRecord(rec)
 	if perr == nil {
-		// sni mode: "<b32(user)>.<token>.<mask>". Put the original SNI
-		// back and forward the byte-identical hello.
-		if s.cfg.MaskDomain != "" && ch.SNI != "" {
-			user, tokenName, err := wire.SplitSNIName(ch.SNI, s.cfg.MaskDomain)
-			if err == nil {
-				key, ok := s.key(user)
-				if !ok {
-					s.log.Warn("unknown user", "user", user, "remote", c.RemoteAddr())
-				} else if tok, err := wire.OpenSNIName(key, tokenName, s.cfg.MaskDomain); err == nil {
-					if restored, err := ch.RestoreSNI(tok.SNI, tok.NoExtBlock); err == nil {
-						_, _ = br.Discard(5 + n)
-						s.relayTo(c, br, user, "sni", tok.Host, tok.Port, restored)
-						return
-					}
+		// sni mode: "<token>.<mask>". Put the original SNI back and
+		// forward the byte-identical hello.
+		if s.cfg.ServerName != "" && ch.SNI != "" {
+			if tok, err := wire.OpenSNIName(s.key, ch.SNI, s.cfg.ServerName); err == nil {
+				if restored, err := ch.RestoreSNI(tok.SNI, tok.NoExtBlock); err == nil {
+					_, _ = br.Discard(5 + n)
+					s.relayTo(c, br, "sni", tok.Host, tok.Port, restored)
+					return
 				}
 			}
 		}
@@ -203,21 +156,12 @@ func (s *Server) handle(c net.Conn) {
 	}
 
 	// A record that is not a valid ClientHello may be an obfuscated one:
-	// 0x00 marker, user name, sealed setup.
-	if len(rec) > 7 && rec[5] == 0 {
-		user, blob, err := wire.CutUserPrefix(rec[6:])
-		if err == nil {
-			key, ok := s.key(user)
-			if !ok {
-				s.log.Warn("unknown user", "user", user, "remote", c.RemoteAddr())
-				return
-			}
-			setup, err := wire.Open(key, blob)
-			if err == nil && setup.Mode == wire.ModeObfs {
-				_, _ = br.Discard(5 + n)
-				s.relayTo(c, br, user, "obfs", setup.Host, setup.Port, setup.Hello)
-				return
-			}
+	// 0x00 marker followed by the sealed setup.
+	if len(rec) > 6 && rec[5] == 0 {
+		if setup, err := wire.Open(s.key, rec[6:]); err == nil && setup.Mode == wire.ModeObfs {
+			_, _ = br.Discard(5 + n)
+			s.relayTo(c, br, "obfs", setup.Host, setup.Port, setup.Hello)
+			return
 		}
 	}
 }
@@ -230,40 +174,33 @@ func (s *Server) handleFull(c net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	user, blob, err := wire.ReadSetup(tc)
+	setup, err := wire.ReadSetup(tc, s.key)
 	if err != nil {
 		s.log.Debug("bad full setup", "remote", c.RemoteAddr(), "err", err)
 		return
 	}
 	_ = tc.SetDeadline(time.Time{})
-	key, ok := s.key(user)
-	if !ok {
-		s.log.Warn("unknown user", "user", user, "remote", c.RemoteAddr())
+	if setup.Mode != wire.ModeFull {
 		return
 	}
-	setup, err := wire.Open(key, blob)
-	if err != nil || setup.Mode != wire.ModeFull {
-		s.log.Debug("full setup rejected", "user", user, "err", err)
-		return
-	}
-	s.relayTo(tc, nil, user, "full", setup.Host, setup.Port, nil)
+	s.relayTo(tc, nil, "full", setup.Host, setup.Port, nil)
 }
 
-func (s *Server) relayTo(c net.Conn, br *bufio.Reader, user, transport, host string, port int, first []byte) {
+func (s *Server) relayTo(c net.Conn, br *bufio.Reader, transport, host string, port int, first []byte) {
 	target, err := s.connect(host, port)
 	if err != nil {
-		s.log.Warn("dial target failed", "user", user, "transport", transport, "target", net.JoinHostPort(host, strconv.Itoa(port)), "err", err)
+		s.log.Warn("dial target failed", "transport", transport, "target", net.JoinHostPort(host, strconv.Itoa(port)), "err", err)
 		return
 	}
 	defer target.Close()
 
 	if len(first) > 0 {
 		if _, err := target.Write(first); err != nil {
-			s.log.Debug("write client hello failed", "user", user, "err", err)
+			s.log.Debug("write client hello failed", "err", err)
 			return
 		}
 	}
-	s.log.Debug("tunnel", "user", user, "transport", transport, "target", net.JoinHostPort(host, strconv.Itoa(port)))
+	s.log.Debug("tunnel", "transport", transport, "target", net.JoinHostPort(host, strconv.Itoa(port)))
 	var reader io.Reader
 	if br != nil {
 		reader = br

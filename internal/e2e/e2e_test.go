@@ -29,10 +29,7 @@ func startServer(t *testing.T) string {
 func startServerWith(t *testing.T, cfg server.Config) string {
 	t.Helper()
 	if cfg.ServerName == "" {
-		cfg.ServerName = "localhost"
-	}
-	if cfg.MaskDomain == "" {
-		cfg.MaskDomain = "www.mask.test"
+		cfg.ServerName = "www.mask.test"
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 5 * time.Second
@@ -53,19 +50,12 @@ func startServerWith(t *testing.T, cfg server.Config) string {
 
 func startClient(t *testing.T, srv, mode, tlsMode string) string {
 	t.Helper()
-	return startClientUser(t, srv, mode, tlsMode, "default", "secret")
-}
-
-func startClientUser(t *testing.T, srv, mode, tlsMode, user, password string) string {
-	t.Helper()
 	return startClientWith(t, client.Config{
 		Server:       srv,
-		User:         user,
-		Password:     password,
+		Password:     "secret",
 		Mode:         mode,
 		TLSMode:      tlsMode,
-		MaskDomain:   "www.mask.test",
-		ServerName:   "localhost",
+		ServerName:   "www.mask.test",
 		Insecure:     true,
 		Timeout:      5 * time.Second,
 		SniffPorts:   "all",
@@ -242,50 +232,6 @@ func TestTLSVersions(t *testing.T) {
 	}
 }
 
-func TestMultipleUsers(t *testing.T) {
-	srv := startServerWith(t, server.Config{
-		Users: []server.User{
-			{Name: "alice", Password: "pa"},
-			{Name: "bob", Password: "pb"},
-		},
-	})
-	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "ok")
-	}))
-	defer origin.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(origin.Certificate())
-
-	cases := []struct {
-		user, password, mode, tlsMode string
-	}{
-		{"alice", "pa", "sni", "sni"},
-		{"bob", "pb", "obfs", "obfs"},
-		{"alice", "pa", "full", "sni"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.user+"/"+tc.mode, func(t *testing.T) {
-			addr := startClientUser(t, srv, tc.mode, tc.tlsMode, tc.user, tc.password)
-			raw := dialSOCKS(t, addr, origin.Listener.Addr().String())
-			defer raw.Close()
-			conn := handshakeTLS(t, raw, "example.com", roots)
-			defer conn.Close()
-			getOK(t, conn, "example.com")
-		})
-	}
-
-	t.Run("unknown user", func(t *testing.T) {
-		addr := startClientUser(t, srv, "sni", "sni", "carol", "pa")
-		raw := dialSOCKS(t, addr, origin.Listener.Addr().String())
-		defer raw.Close()
-		conn := tls.Client(raw, &tls.Config{ServerName: "example.com", RootCAs: roots})
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-		if err := conn.Handshake(); err == nil {
-			t.Fatal("handshake succeeded for an unknown user")
-		}
-	})
-}
-
 func TestNonTLSThroughFullTunnel(t *testing.T) {
 	srv := startServer(t)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -336,8 +282,7 @@ func TestHTTPConnectTLS(t *testing.T) {
 		Password:     "secret",
 		Mode:         "auto",
 		TLSMode:      "sni",
-		MaskDomain:   "www.mask.test",
-		ServerName:   "localhost",
+		ServerName:   "www.mask.test",
 		Insecure:     true,
 		Timeout:      5 * time.Second,
 		SniffPorts:   "443", // the origin uses an ephemeral port
@@ -431,8 +376,7 @@ func TestSniffCacheBypassesPortWhitelist(t *testing.T) {
 		Password:       "secret",
 		Mode:           "auto",
 		TLSMode:        "sni",
-		MaskDomain:     "www.mask.test",
-		ServerName:     "localhost",
+		ServerName:     "www.mask.test",
 		Insecure:       true,
 		Timeout:        5 * time.Second,
 		SniffPorts:     "443", // the origin is on an ephemeral port
@@ -483,8 +427,7 @@ func TestSOCKSUsesPortWhitelist(t *testing.T) {
 		Password:     "secret",
 		Mode:         "auto",
 		TLSMode:      "sni",
-		MaskDomain:   "www.mask.test",
-		ServerName:   "localhost",
+		ServerName:   "www.mask.test",
 		Insecure:     true,
 		Timeout:      5 * time.Second,
 		SniffPorts:   "443", // the origin uses an ephemeral port
@@ -550,8 +493,7 @@ func TestSniffTimeoutDoesNotPoisonTunnel(t *testing.T) {
 		Password:     "secret",
 		Mode:         "auto",
 		TLSMode:      "sni",
-		MaskDomain:   "www.mask.test",
-		ServerName:   "localhost",
+		ServerName:   "www.mask.test",
 		Insecure:     true,
 		Timeout:      5 * time.Second,
 		SniffPorts:   port, // sniff this destination, but it speaks second
@@ -595,8 +537,7 @@ func TestWrongPasswordRejected(t *testing.T) {
 		Password:   "wrong",
 		Mode:       "auto",
 		TLSMode:    "sni",
-		MaskDomain: "www.mask.test",
-		ServerName: "localhost",
+		ServerName: "www.mask.test",
 		Insecure:   true,
 		Timeout:    3 * time.Second,
 	})

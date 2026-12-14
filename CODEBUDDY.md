@@ -6,8 +6,8 @@ This file provides guidance to CodeBuddy Code when working with code in this rep
 
 TTC is a Go proxy protocol implementation with a local SOCKS5/HTTP client and a remote relay server. It is not a general-purpose VPN: the distinguishing feature is TLS-aware transport selection and ClientHello camouflage while keeping the end-to-end TLS session intact.
 
-- `full`: the client opens a real TLS connection to the TTC server, sends a per-user setup block, then relays the payload inside that TLS tunnel (trojan-like). Used for non-TLS streams.
-- `sni`: only the SNI of the app's ClientHello is changed to `<b32(user)>.<encrypted token>.<mask_domain>`. The server restores the original ClientHello byte-for-byte and forwards it to the real target. After the first record, bytes are relayed untouched.
+- `full`: the client opens a real TLS connection to the TTC server, sends an authenticated setup block, then relays the payload inside that TLS tunnel (trojan-like). Used for non-TLS streams.
+- `sni`: only the SNI of the app's ClientHello is changed to `<encrypted token>.<server_name>`. The server restores the original ClientHello byte-for-byte and forwards it to the real target. After the first record, bytes are relayed untouched.
 - `obfs`: the whole ClientHello is sealed into a bogus handshake record; the server unseals it and forwards the original. After the first record, relay is raw.
 
 ## Commands
@@ -62,9 +62,9 @@ local app
         -> obfs: seal ClientHello in a fake record
   -> TTC server (one listener)
      -> handle: inspect first record
-        -> sni : per-user key -> restore original hello -> target
+        -> sni : shared key -> restore original hello -> target
         -> full: ALPN ttc-full/1 -> TLS -> ReadSetup -> target
-        -> obfs: marker + user + sealed setup -> target
+        -> obfs: marker + sealed setup -> target
      -> raw relay after the first record (sni/obfs) or inside TLS (full)
 ```
 
@@ -84,19 +84,19 @@ local app
 
 - sni and obfs only transform the first ClientHello. Everything after it is a raw relay. The TLS session is end-to-end between the app and the real target; the TTC server is a relay, not a MITM.
 - The server must rebuild the original ClientHello **byte-identically** for the TLS transcript to validate. `buildSNI` does a self-check (`RestoreSNI` result must equal the input) and falls back to obfs/full when it cannot.
-- `mask_domain` must match on client and server. Visible SNI is `<b32(user)>.<token>.<mask_domain>`; the mask gives the token a benign parent domain and a split point. It should resolve to the server (wildcard DNS) for active-probe resistance.
-- Usernames are limited to 39 bytes because sni puts the base32-encoded name in one DNS label. Usernames are visible in sni/obfs and hidden inside TLS in full.
-- `full` uses ALPN `ttc-full/1` and `wire.WriteSetup` / `wire.ReadSetup` for the user + sealed setup block.
-- `internal/wire` owns the setup block, SNI token, address encoding, user prefix, and AES-256-GCM helpers. `internal/hello` owns ClientHello parse/rebuild, SNI/ALPN/`supported_versions`, and exact SNI restoration.
+- `server_name` is the TTC server's domain and must match on client and server. It is the full tunnel's outer TLS SNI/certificate name and the sni mask suffix: visible SNI is `<token>.<server_name>`. It should resolve to the server (wildcard DNS) for active-probe resistance.
+- Authentication is a single shared password (trojan-style); there are no usernames. The same key is used for the sni token, obfs frame and full setup block.
+- `full` uses ALPN `ttc-full/1` and `wire.WriteSetup` / `wire.ReadSetup` for the sealed setup block.
+- `internal/wire` owns the setup block, SNI token, address encoding, and AES-256-GCM helpers. `internal/hello` owns ClientHello parse/rebuild, SNI/ALPN/`supported_versions`, and exact SNI restoration.
 - TLS versions 1.1/1.2/1.3 are considered camouflage-eligible; older/unknown versions go to `full`.
 
 ### Configuration and logging
 
 - JSON only, strict (`DisallowUnknownFields`, no trailing data), durations are Go strings (`"10s"`). Unknown keys fail startup.
-- Client JSON: `listen`, `server`, `user`, `password`, `mode`, `tls_mode`, `mask_domain`, `server_name`, `pin`, `insecure`, `timeout`, `sniff_ports`, `sniff_timeout`, `sniff_cache_size`, `sniff_cache_ttl`, `log_level`, `log_format`.
-- Server JSON: `listen`, `users` (object `name: password`), `password`, `cert`, `key`, `server_name`, `mask_domain`, `fallback`, `timeout`, `log_level`, `log_format`.
+- Client JSON: `listen`, `server`, `password`, `mode`, `tls_mode`, `server_name`, `pin`, `insecure`, `timeout`, `sniff_ports`, `sniff_timeout`, `sniff_cache_size`, `sniff_cache_ttl`, `log_level`, `log_format`.
+- Server JSON: `listen`, `password`, `cert`, `key`, `server_name`, `fallback`, `timeout`, `log_level`, `log_format`.
 - `cmd/*/main.go` contain the JSON structs and pre-filled defaults. The CLI (Kong) parses only the config path.
-- Logs use `log/slog` (`internal/logging`), text or JSON. Debug logs include `user`, `target`, `transport`, and sniff-cache hits.
+- Logs use `log/slog` (`internal/logging`), text or JSON. Debug logs include `target`, `transport`, and sniff-cache hits.
 
 ## Pitfalls
 
