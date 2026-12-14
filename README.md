@@ -88,14 +88,14 @@ k5q2...7z.www.example.com
 
 ## 配置
 
-命令行只接收一个参数：JSON 配置文件路径。
+命令行只有一个二进制，用 Kong 子命令区分角色，参数是 JSON 配置文件路径：
 
 ```sh
-./ttc-client client.json
-./ttc-server server.json
+./ttc client client.json
+./ttc server server.json
 ```
 
-所有选项都在 JSON 里，CLI 没有其他业务参数；`--help` 仍由 Kong 提供。JSON 使用严格解析，未知字段会直接报错，避免拼写错误被忽略。时长字段写成 Go duration 字符串：`"10s"`、`"500ms"`。
+所有选项都在 JSON 里，CLI 没有其他业务参数；`ttc --help` 和 `ttc <command> --help` 仍由 Kong 提供。JSON 使用严格解析，未知字段会直接报错，避免拼写错误被忽略。时长字段写成 Go duration 字符串：`"10s"`、`"500ms"`。
 
 ### 客户端 JSON
 
@@ -140,8 +140,7 @@ k5q2...7z.www.example.com
 ## 构建
 
 ```sh
-go build -o ttc-server ./cmd/ttc-server
-go build -o ttc-client ./cmd/ttc-client
+go build -o ttc ./cmd/ttc
 ```
 
 ## 使用
@@ -149,8 +148,8 @@ go build -o ttc-client ./cmd/ttc-client
 只需要准备两个 JSON 文件，然后分别启动：
 
 ```sh
-./ttc-server server.json
-./ttc-client client.json
+./ttc server server.json
+./ttc client client.json
 ```
 
 服务端未提供证书时会生成自签名证书并打印 SHA-256 指纹；客户端的 `pin` 就填这个值。
@@ -250,8 +249,7 @@ go test -run '^$' -bench 'Benchmark(TLSDirect|TLSThroughSNI|TLSThroughFull|AutoN
 ## 目录
 
 ```
-cmd/ttc-client        Kong CLI、JSON 配置、本地代理入口
-cmd/ttc-server        Kong CLI、JSON 配置、服务端入口
+cmd/ttc                Kong CLI、JSON 配置、client / server 子命令
 internal/hello        ClientHello 解析 / 重组 / 版本识别
 internal/wire         Setup 块、SNI token、AEAD
 internal/client       SOCKS5、HTTP、流识别、传输选择

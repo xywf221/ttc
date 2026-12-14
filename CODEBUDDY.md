@@ -14,8 +14,7 @@ TTC is a Go proxy protocol implementation with a local SOCKS5/HTTP client and a 
 
 ```sh
 go build ./...
-go build -o ttc-client ./cmd/ttc-client
-go build -o ttc-server ./cmd/ttc-server
+go build -o ttc ./cmd/ttc
 
 gofmt -w .
 go vet ./...
@@ -39,12 +38,12 @@ go test -run '^$' \
   -benchtime=1s -count=3 ./internal/e2e
 ```
 
-Run the binaries. The CLI only accepts a JSON config path; every option lives in the file:
+Run the binary. Kong uses subcommands to select the role:
 
 ```sh
-./ttc-client client.json
-./ttc-server server.json
-./ttc-client --help
+./ttc client client.json
+./ttc server server.json
+./ttc --help
 ```
 
 If `go` dependency verification times out against `sum.golang.org` in this environment, use `GOSUMDB=off` for `go get`/`go mod tidy`.
@@ -95,7 +94,7 @@ local app
 - JSON only, strict (`DisallowUnknownFields`, no trailing data), durations are Go strings (`"10s"`). Unknown keys fail startup.
 - Client JSON: `listen`, `server`, `password`, `mode`, `tls_mode`, `server_name`, `pin`, `insecure`, `timeout`, `sniff_ports`, `sniff_timeout`, `sniff_cache_size`, `sniff_cache_ttl`, `log_level`, `log_format`.
 - Server JSON: `listen`, `password`, `cert`, `key`, `server_name`, `fallback`, `timeout`, `log_level`, `log_format`.
-- `cmd/*/main.go` contain the JSON structs and pre-filled defaults. The CLI (Kong) parses only the config path.
+- `cmd/ttc/main.go` contains both JSON config structs and their defaults. The CLI (Kong) parses the `client`/`server` subcommand and a config path.
 - Logs use `log/slog` (`internal/logging`), text or JSON. Debug logs include `target`, `transport`, and sniff-cache hits.
 
 ## Pitfalls
@@ -109,6 +108,6 @@ local app
 
 - Add/remove a transport: `client.open` + `startCamouflage`/`build*`, `server.handle`, `internal/wire`, e2e tests, README.
 - Change wire bytes/framing: `internal/wire` + `internal/client` frame builders + `internal/server` parsers + `internal/wire` tests + e2e.
-- Add a config option: `cmd/ttc-client/main.go` or `cmd/ttc-server/main.go` struct + defaults + the corresponding `client.Config`/`server.Config` + README.
+- Add a config option: `cmd/ttc/main.go` struct + defaults + the corresponding `client.Config`/`server.Config` + README.
 - Change sniff behavior: `client.open`, `sniff`, `clientReader`, `sniffCache`; keep `TestSniffTimeoutDoesNotPoisonTunnel` and the cache tests passing.
 - User-facing documentation is Chinese in `README.md`; keep it in sync with config/CLI changes.

@@ -15,13 +15,37 @@ import (
 	"github.com/xywf221/ttc/internal/client"
 	"github.com/xywf221/ttc/internal/config"
 	"github.com/xywf221/ttc/internal/logging"
+	"github.com/xywf221/ttc/internal/server"
 )
 
 type cli struct {
-	Config string `arg:"" type:"existingfile" help:"JSON config file"`
+	Client clientCmd `cmd:"" help:"Run the local SOCKS5/HTTP proxy client"`
+	Server serverCmd `cmd:"" help:"Run the remote TTC relay server"`
 }
 
-type fileConfig struct {
+type clientCmd struct {
+	Config string `arg:"" type:"existingfile" help:"JSON config file (client)"`
+}
+
+func (c *clientCmd) Run() error { return runClient(c.Config) }
+
+type serverCmd struct {
+	Config string `arg:"" type:"existingfile" help:"JSON config file (server)"`
+}
+
+func (s *serverCmd) Run() error { return runServer(s.Config) }
+
+func main() {
+	ctx := kong.Parse(&cli{},
+		kong.Name("ttc"),
+		kong.Description("TTC proxy: TLS transport camouflage. All options live in the JSON config file."),
+	)
+	ctx.FatalIfErrorf(ctx.Run())
+}
+
+// ---- client ----
+
+type clientFileConfig struct {
 	Listen         string          `json:"listen"`
 	Server         string          `json:"server"`
 	Password       string          `json:"password"`
@@ -39,8 +63,8 @@ type fileConfig struct {
 	LogFormat      string          `json:"log_format"`
 }
 
-func defaultFile() fileConfig {
-	return fileConfig{
+func defaultClientFile() clientFileConfig {
+	return clientFileConfig{
 		Listen:         "127.0.0.1:1080",
 		Mode:           "auto",
 		TLSMode:        "sni",
@@ -54,17 +78,8 @@ func defaultFile() fileConfig {
 	}
 }
 
-func main() {
-	var c cli
-	ctx := kong.Parse(&c,
-		kong.Name("ttc-client"),
-		kong.Description("TTC local proxy. All options live in the JSON config file."),
-	)
-	ctx.FatalIfErrorf(run(c.Config))
-}
-
-func run(path string) error {
-	f := defaultFile()
+func runClient(path string) error {
+	f := defaultClientFile()
 	if err := config.Load(path, &f); err != nil {
 		return err
 	}
@@ -80,7 +95,7 @@ func run(path string) error {
 		f.TLSMode = "obfs"
 	}
 	if f.Listen == "" {
-		return errors.New("ttc-client: listen address is required")
+		return errors.New("ttc client: listen address is required")
 	}
 
 	p, err := client.New(client.Config{
@@ -125,4 +140,64 @@ func run(path string) error {
 	<-sig
 	logger.Info("shutting down")
 	return nil
+}
+
+// ---- server ----
+
+type serverFileConfig struct {
+	Listen     string          `json:"listen"`
+	Password   string          `json:"password"`
+	Cert       string          `json:"cert"`
+	Key        string          `json:"key"`
+	ServerName string          `json:"server_name"`
+	Fallback   string          `json:"fallback"`
+	Timeout    config.Duration `json:"timeout"`
+	LogLevel   string          `json:"log_level"`
+	LogFormat  string          `json:"log_format"`
+}
+
+func defaultServerFile() serverFileConfig {
+	return serverFileConfig{
+		Listen:     ":443",
+		ServerName: "localhost",
+		Timeout:    config.Duration(10 * time.Second),
+		LogLevel:   "info",
+		LogFormat:  "text",
+	}
+}
+
+func runServer(path string) error {
+	f := defaultServerFile()
+	if err := config.Load(path, &f); err != nil {
+		return err
+	}
+
+	logger, err := logging.New(f.LogLevel, f.LogFormat)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	s, err := server.New(server.Config{
+		Listen:     f.Listen,
+		Password:   f.Password,
+		CertFile:   f.Cert,
+		KeyFile:    f.Key,
+		ServerName: f.ServerName,
+		Fallback:   f.Fallback,
+		Timeout:    f.Timeout.Std(),
+		Logger:     logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	logger.Info("server starting",
+		"listen", f.Listen,
+		"server_name", f.ServerName,
+		"fallback", f.Fallback,
+	)
+	logger.Info("certificate", "sha256", s.Fingerprint())
+
+	return s.ListenAndServe()
 }
