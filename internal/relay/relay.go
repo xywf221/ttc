@@ -11,13 +11,9 @@ import (
 //
 // ar, when non-nil, is used instead of a for reading (it usually wraps a
 // bufio.Reader holding bytes peeked before the tunnel was established).
-// br does the same for b.
-func Pipe(a net.Conn, ar io.Reader, b net.Conn, br io.Reader) {
+func Pipe(a net.Conn, ar io.Reader, b net.Conn) {
 	if ar == nil {
 		ar = a
-	}
-	if br == nil {
-		br = b
 	}
 
 	var wg sync.WaitGroup
@@ -30,7 +26,7 @@ func Pipe(a net.Conn, ar io.Reader, b net.Conn, br io.Reader) {
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(a, br)
+		_, _ = io.Copy(a, b)
 		closeWrite(a)
 	}()
 

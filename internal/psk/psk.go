@@ -5,9 +5,19 @@ package psk
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+)
+
+const (
+	// InfoSNI is the HKDF label for the SNI token key.
+	InfoSNI = "ttc-v2/sni"
+	// InfoObfs is the HKDF label for the obfuscated handshake key.
+	InfoObfs = "ttc-v2/obfs"
+	// InfoFull is the HKDF label for the full-tunnel setup key.
+	InfoFull = "ttc-v2/full"
 )
 
 // Key is a symmetric key shared by the client and the server.
@@ -15,13 +25,22 @@ type Key struct {
 	aead cipher.AEAD
 }
 
-// Derive turns a human password into a 256-bit key.
-func Derive(password string) (*Key, error) {
+// DeriveSub derives a purpose-specific 256-bit key from a high-entropy PSK
+// using HKDF-SHA256. sni, obfs and full must not share one key.
+func DeriveSub(password, info string) (*Key, error) {
 	if password == "" {
 		return nil, errors.New("ttc: empty password")
 	}
-	sum := sha256.Sum256([]byte("ttc-v1|" + password))
-	block, err := aes.NewCipher(sum[:])
+	ikm := sha256.Sum256([]byte("ttc-v2|" + password))
+	okm, err := hkdf.Key(sha256.New, ikm[:], nil, info, 32)
+	if err != nil {
+		return nil, err
+	}
+	return fromBytes(okm)
+}
+
+func fromBytes(b []byte) (*Key, error) {
+	block, err := aes.NewCipher(b)
 	if err != nil {
 		return nil, err
 	}

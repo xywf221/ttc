@@ -47,8 +47,8 @@ func TestParseRoundTrip(t *testing.T) {
 	if ch.SNI != "a.example" {
 		t.Fatalf("sni = %q", ch.SNI)
 	}
-	if len(ch.ALPN) != 2 || ch.ALPN[0] != "h2" || ch.ALPN[1] != "http/1.1" {
-		t.Fatalf("alpn = %v", ch.ALPN)
+	if len(ch.Extensions) != 2 {
+		t.Fatalf("extensions = %d", len(ch.Extensions))
 	}
 	out, err := ch.Marshal()
 	if err != nil {
@@ -80,8 +80,8 @@ func TestSetSNI(t *testing.T) {
 	if got.SNI != "mask.example" {
 		t.Fatalf("sni = %q", got.SNI)
 	}
-	if len(got.ALPN) != 2 {
-		t.Fatalf("alpn lost: %v", got.ALPN)
+	if !bytes.Equal(got.Extensions[1].Data, ch.Extensions[1].Data) {
+		t.Fatal("non-SNI extension was altered")
 	}
 	if ch.SNI != "a.example" {
 		t.Fatal("clone mutated the original")

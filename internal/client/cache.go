@@ -9,8 +9,7 @@ import (
 	"time"
 )
 
-// sniffCache remembers whether a destination speaks TLS. Keys are
-// "host:port"; the value is refreshed on every hit.
+// sniffCache remembers whether a destination speaks TLS. Keys are "host:port".
 type sniffCache struct {
 	mu    sync.Mutex
 	size  int

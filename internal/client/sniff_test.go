@@ -60,7 +60,7 @@ func TestSniffTLSVersions(t *testing.T) {
 			}()
 
 			_ = b.SetReadDeadline(time.Now().Add(2 * time.Second))
-			_, ch, _, _ := p.sniff(b, bufio.NewReader(b))
+			_, ch, _ := p.sniff(b, bufio.NewReader(b))
 			if !tc.accept {
 				if ch != nil {
 					t.Fatalf("accepted %s", tc.name)

@@ -39,10 +39,6 @@ func (c *clientCmd) Run() error {
 	}
 	slog.SetDefault(logger)
 
-	if (f.Mode == "auto" || f.Mode == "sni") && f.TLSMode == "sni" && f.ServerName == "" {
-		logger.Warn("server_name is empty; using obfs instead of sni")
-		f.TLSMode = "obfs"
-	}
 	if f.Listen == "" {
 		return errors.New("ttc client: listen address is required")
 	}
@@ -53,6 +49,7 @@ func (c *clientCmd) Run() error {
 		Mode:           f.Mode,
 		TLSMode:        f.TLSMode,
 		ServerName:     f.ServerName,
+		SNIMask:        f.SNIMask,
 		PinSHA256:      f.Pin,
 		Insecure:       f.Insecure,
 		Timeout:        f.Timeout.Std(),
@@ -108,14 +105,17 @@ func (s *serverCmd) Run() error {
 	slog.SetDefault(logger)
 
 	srv, err := server.New(server.Config{
-		Listen:     f.Listen,
-		Password:   f.Password,
-		CertFile:   f.Cert,
-		KeyFile:    f.Key,
-		ServerName: f.ServerName,
-		Fallback:   f.Fallback,
-		Timeout:    f.Timeout.Std(),
-		Logger:     logger,
+		Listen:          f.Listen,
+		Password:        f.Password,
+		Passwords:       f.Passwords,
+		CertFile:        f.Cert,
+		KeyFile:         f.Key,
+		ServerName:      f.ServerName,
+		Masks:           f.Masks,
+		Fallback:        f.Fallback,
+		ReplayCacheSize: f.ReplayCacheSize,
+		Timeout:         f.Timeout.Std(),
+		Logger:          logger,
 	})
 	if err != nil {
 		return err
@@ -146,6 +146,7 @@ type clientFileConfig struct {
 	Mode           string          `json:"mode"`
 	TLSMode        string          `json:"tls_mode"`
 	ServerName     string          `json:"server_name"`
+	SNIMask        string          `json:"sni_mask"`
 	Pin            string          `json:"pin"`
 	Insecure       bool            `json:"insecure"`
 	Timeout        config.Duration `json:"timeout"`
@@ -173,15 +174,18 @@ func defaultClientFile() clientFileConfig {
 }
 
 type serverFileConfig struct {
-	Listen     string          `json:"listen"`
-	Password   string          `json:"password"`
-	Cert       string          `json:"cert"`
-	Key        string          `json:"key"`
-	ServerName string          `json:"server_name"`
-	Fallback   string          `json:"fallback"`
-	Timeout    config.Duration `json:"timeout"`
-	LogLevel   string          `json:"log_level"`
-	LogFormat  string          `json:"log_format"`
+	Listen          string          `json:"listen"`
+	Password        string          `json:"password"`
+	Passwords       []string        `json:"passwords"`
+	Cert            string          `json:"cert"`
+	Key             string          `json:"key"`
+	ServerName      string          `json:"server_name"`
+	Masks           []string        `json:"masks"`
+	Fallback        string          `json:"fallback"`
+	ReplayCacheSize int             `json:"replay_cache_size"`
+	Timeout         config.Duration `json:"timeout"`
+	LogLevel        string          `json:"log_level"`
+	LogFormat       string          `json:"log_format"`
 }
 
 func defaultServerFile() serverFileConfig {

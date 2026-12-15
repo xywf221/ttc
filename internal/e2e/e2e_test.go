@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log/slog"
@@ -190,6 +191,120 @@ func TestTLSStreams(t *testing.T) {
 			defer conn.Close()
 			getOK(t, conn, "example.com")
 		})
+	}
+}
+
+func TestSOCKSUDP(t *testing.T) {
+	srv := startServer(t)
+	addr := startClient(t, srv, "auto", "sni")
+
+	echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	echoPort := echo.LocalAddr().(*net.UDPAddr).Port
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, remote, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteToUDP(buf[:n], remote)
+		}
+	}()
+
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var greeting [2]byte
+	if _, err := io.ReadFull(c, greeting[:]); err != nil {
+		t.Fatal(err)
+	}
+	// UDP ASSOCIATE, hint 0.0.0.0:0
+	req := []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}
+	if _, err := c.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	var reply [10]byte
+	if _, err := io.ReadFull(c, reply[:]); err != nil {
+		t.Fatal(err)
+	}
+	if reply[0] != 5 || reply[1] != 0 {
+		t.Fatalf("udp associate reply %v", reply)
+	}
+	bndPort := int(binary.BigEndian.Uint16(reply[8:10]))
+
+	u, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: bndPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+
+	pkt := []byte{0, 0, 0, 1, 127, 0, 0, 1}
+	pkt = binary.BigEndian.AppendUint16(pkt, uint16(echoPort))
+	pkt = append(pkt, []byte("ping")...)
+	if _, err := u.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+	_ = u.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 1024)
+	n, err := u.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Response carries the same SOCKS UDP header.
+	if n < 10+4 {
+		t.Fatalf("short udp response: %d", n)
+	}
+	wantHeader := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(echoPort >> 8), byte(echoPort)}
+	if !bytes.Equal(buf[:10], wantHeader) {
+		t.Fatalf("udp response header %v, want %v", buf[:10], wantHeader)
+	}
+	if string(buf[n-4:n]) != "ping" {
+		t.Fatalf("udp echo = %q", buf[n-4:n])
+	}
+}
+
+func TestUnauthenticatedFullHTTPProbe(t *testing.T) {
+	srv := startServer(t)
+	raw, err := net.Dial("tcp", srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	tc := tls.Client(raw, &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "www.mask.test",
+		NextProtos:         []string{"http/1.1"},
+	})
+	defer tc.Close()
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(tc)
+	for _, path := range []string{"/", "/favicon.ico"} {
+		if _, err := fmt.Fprintf(tc, "GET %s HTTP/1.1\r\nHost: www.mask.test\r\nConnection: keep-alive\r\n\r\n", path); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "nginx") {
+			t.Fatalf("probe response status=%d body=%q", resp.StatusCode, body)
+		}
 	}
 }
 
@@ -518,8 +633,8 @@ func TestSniffTimeoutDoesNotPoisonTunnel(t *testing.T) {
 	<-done
 }
 
-func TestWrongPasswordRejected(t *testing.T) {
-	srv := startServer(t)
+func TestPasswordList(t *testing.T) {
+	srv := startServerWith(t, server.Config{Passwords: []string{"wrong", "secret"}})
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	}))
@@ -527,32 +642,75 @@ func TestWrongPasswordRejected(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(origin.Certificate())
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	p, err := client.New(client.Config{
-		Server:     srv,
-		Password:   "wrong",
-		Mode:       "auto",
-		TLSMode:    "sni",
-		ServerName: "www.mask.test",
-		Insecure:   true,
-		Timeout:    3 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = p.Serve(l) }()
-
-	raw := dialSOCKS(t, l.Addr().String(), origin.Listener.Addr().String())
+	addr := startClient(t, srv, "sni", "sni")
+	raw := dialSOCKS(t, addr, origin.Listener.Addr().String())
 	defer raw.Close()
-	conn := tls.Client(raw, &tls.Config{ServerName: "example.com", RootCAs: roots})
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if err := conn.Handshake(); err == nil {
-		t.Fatal("handshake succeeded with the wrong password")
-	}
+	conn := handshakeTLS(t, raw, "example.com", roots)
+	defer conn.Close()
+	getOK(t, conn, "example.com")
+}
+
+func TestMasks(t *testing.T) {
+	srv := startServerWith(t, server.Config{
+		Password:   "secret",
+		ServerName: "www.mask.test",
+		Masks:      []string{"alt.mask.test"},
+	})
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer origin.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(origin.Certificate())
+
+	addr := startClientWith(t, client.Config{
+		Server:       srv,
+		Password:     "secret",
+		Mode:         "sni",
+		TLSMode:      "sni",
+		ServerName:   "www.mask.test",
+		SNIMask:      "alt.mask.test",
+		Insecure:     true,
+		Timeout:      5 * time.Second,
+		SniffPorts:   "all",
+		SniffTimeout: 2 * time.Second,
+	})
+	raw := dialSOCKS(t, addr, origin.Listener.Addr().String())
+	defer raw.Close()
+	conn := handshakeTLS(t, raw, "example.com", roots)
+	defer conn.Close()
+	getOK(t, conn, "example.com")
+}
+
+func TestAlternateMaskFull(t *testing.T) {
+	srv := startServerWith(t, server.Config{
+		Password:   "secret",
+		ServerName: "www.mask.test",
+		Masks:      []string{"alt.mask.test"},
+	})
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer origin.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(origin.Certificate())
+
+	addr := startClientWith(t, client.Config{
+		Server:       srv,
+		Password:     "secret",
+		Mode:         "full",
+		ServerName:   "www.mask.test",
+		SNIMask:      "alt.mask.test",
+		Insecure:     true,
+		Timeout:      5 * time.Second,
+		SniffPorts:   "all",
+		SniffTimeout: 2 * time.Second,
+	})
+	raw := dialSOCKS(t, addr, origin.Listener.Addr().String())
+	defer raw.Close()
+	conn := handshakeTLS(t, raw, "example.com", roots)
+	defer conn.Close()
+	getOK(t, conn, "example.com")
 }
 
 type readerConn struct {

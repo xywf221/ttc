@@ -3,6 +3,8 @@
 package wire
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
 	"errors"
@@ -17,16 +19,18 @@ import (
 
 const (
 	// Magic marks the start of a setup block.
-	Magic = "TTC1"
-	// FullALPN is the ALPN advertised by the full transport. It is an
-	// ordinary http/1.1 so the outer handshake does not look distinctive.
-	FullALPN = "http/1.1"
+	Magic = "TTC2"
+	// FullALPN is the ordinary ALPN used by the full transport and HTTP cover.
+	FullALPN   = "http/1.1"
+	readyMagic = "TTC2-READY"
 
 	// ModeObfs: the original ClientHello is sealed as the body of a bogus
 	// handshake record.
 	ModeObfs = 2
 	// ModeFull: everything, including the payload, is wrapped in real TLS.
 	ModeFull = 3
+	// ModeUDP: the setup is followed by length-prefixed UDP datagrams.
+	ModeUDP = 4
 
 	// MaxSkew is the accepted clock difference for setup blocks.
 	MaxSkew = 300 * time.Second
@@ -34,10 +38,25 @@ const (
 	maxSetup = 0xffff
 )
 
+// randomPad returns n random bytes where n is uniformly random in [0, max).
+func randomPad(max int) []byte {
+	var b [1]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("ttc/wire: crypto/rand failed: " + err.Error())
+	}
+	n := int(b[0]) % max
+	pad := make([]byte, n)
+	if n > 0 {
+		if _, err := rand.Read(pad); err != nil {
+			panic("ttc/wire: crypto/rand failed: " + err.Error())
+		}
+	}
+	return pad
+}
+
 // Setup is the authenticated header sent before the payload.
 type Setup struct {
 	Mode  byte
-	Flags byte
 	Host  string
 	Port  int
 	TS    int64
@@ -53,30 +72,33 @@ func (s *Setup) Marshal() ([]byte, error) {
 	if len(s.Hello) > 0xffffff {
 		return nil, errors.New("ttc/wire: hello too large")
 	}
-	out := make([]byte, 0, 6+len(addr)+8+3+len(s.Hello))
+	out := make([]byte, 0, 5+len(addr)+8+3+len(s.Hello))
 	out = append(out, Magic...)
-	out = append(out, s.Mode, s.Flags)
+	out = append(out, s.Mode)
 	out = append(out, addr...)
 	var ts [8]byte
 	binary.BigEndian.PutUint64(ts[:], uint64(s.TS))
 	out = append(out, ts[:]...)
 	out = append(out, byte(len(s.Hello)>>16), byte(len(s.Hello)>>8), byte(len(s.Hello)))
 	out = append(out, s.Hello...)
+	pad := randomPad(256)
+	out = append(out, byte(len(pad)>>8), byte(len(pad)))
+	out = append(out, pad...)
 	return out, nil
 }
 
 // Parse decodes a setup block.
 func Parse(b []byte) (*Setup, error) {
-	if len(b) < 6 || string(b[:4]) != Magic {
+	if len(b) < 5 || string(b[:4]) != Magic {
 		return nil, errors.New("ttc/wire: bad magic")
 	}
-	s := &Setup{Mode: b[4], Flags: b[5]}
-	host, port, n, err := decodeAddr(b[6:])
+	s := &Setup{Mode: b[4]}
+	host, port, n, err := decodeAddr(b[5:])
 	if err != nil {
 		return nil, err
 	}
 	s.Host, s.Port = host, port
-	p := b[6+n:]
+	p := b[5+n:]
 	if len(p) < 11 {
 		return nil, errors.New("ttc/wire: short setup")
 	}
@@ -84,20 +106,27 @@ func Parse(b []byte) (*Setup, error) {
 	p = p[8:]
 	hl := int(p[0])<<16 | int(p[1])<<8 | int(p[2])
 	p = p[3:]
-	if hl != len(p) {
+	if len(p) < hl+2 {
 		return nil, errors.New("ttc/wire: bad hello length")
 	}
-	s.Hello = append([]byte(nil), p...)
+	s.Hello = append([]byte(nil), p[:hl]...)
+	p = p[hl:]
+	pl := int(p[0])<<8 | int(p[1])
+	if len(p) != 2+pl {
+		return nil, errors.New("ttc/wire: bad setup padding")
+	}
 	return s, nil
 }
 
 // Valid checks the setup timestamp.
 func (s *Setup) Valid(now time.Time) bool {
-	d := now.Unix() - s.TS
-	if d < 0 {
-		d = -d
-	}
-	return d <= int64(MaxSkew/time.Second)
+	return validTimestamp(s.TS, now)
+}
+
+func validTimestamp(ts int64, now time.Time) bool {
+	seconds := now.Unix()
+	skew := int64(MaxSkew / time.Second)
+	return ts >= seconds-skew && ts <= seconds+skew
 }
 
 // Seal marshals and encrypts a setup block.
@@ -137,14 +166,14 @@ func WriteSetup(w io.Writer, k *psk.Key, s *Setup) error {
 	hdr := make([]byte, 6)
 	copy(hdr, Magic)
 	binary.BigEndian.PutUint16(hdr[4:], uint16(len(blob)))
-	if _, err := w.Write(append(hdr, blob...)); err != nil {
+	if err := writeAll(w, hdr); err != nil {
 		return err
 	}
-	return nil
+	return writeAll(w, blob)
 }
 
-// ReadSetup reads a setup block written by WriteSetup.
-func ReadSetup(r io.Reader, k *psk.Key) (*Setup, error) {
+// ReadSetupBlob reads the length-prefixed setup blob without decrypting it.
+func ReadSetupBlob(r io.Reader) ([]byte, error) {
 	hdr := make([]byte, 6)
 	if _, err := io.ReadFull(r, hdr); err != nil {
 		return nil, err
@@ -160,7 +189,40 @@ func ReadSetup(r io.Reader, k *psk.Key) (*Setup, error) {
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return nil, err
 	}
-	return Open(k, buf)
+	return buf, nil
+}
+
+// WriteReady acknowledges that the server authenticated the setup and opened
+// the requested upstream transport.
+func WriteReady(w io.Writer) error {
+	return writeAll(w, []byte(readyMagic))
+}
+
+// ReadReady waits for WriteReady, failing when authentication or upstream
+// setup was rejected.
+func ReadReady(r io.Reader) error {
+	b := make([]byte, len(readyMagic))
+	if _, err := io.ReadFull(r, b); err != nil {
+		return err
+	}
+	if string(b) != readyMagic {
+		return errors.New("ttc/wire: invalid full setup acknowledgement")
+	}
+	return nil
+}
+
+func writeAll(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
 }
 
 func encodeAddr(host string, port int) ([]byte, error) {
@@ -238,23 +300,22 @@ const (
 // insensitive once normalised.
 var b32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
-// SNIToken is the compact replacement for the old full-ClientHello
-// extension. It carries just the routing information and the original SNI.
+// SNIToken carries the routing information and the original SNI hidden in
+// the visible sni name.
 type SNIToken struct {
 	Host       string
 	Port       int
 	TS         int64
 	SNI        string // original SNI, empty when the hello had none
 	NoExtBlock bool   // original hello had no extensions block at all
+	// ReplayID identifies the sealed token independently of DNS case, label
+	// boundaries, and mask aliases. Populated only by OpenSNIName.
+	ReplayID [sha256.Size]byte
 }
 
 // Valid checks the token timestamp.
 func (t *SNIToken) Valid(now time.Time) bool {
-	d := now.Unix() - t.TS
-	if d < 0 {
-		d = -d
-	}
-	return d <= int64(MaxSkew/time.Second)
+	return validTimestamp(t.TS, now)
 }
 
 func (t *SNIToken) marshal() ([]byte, error) {
@@ -277,6 +338,9 @@ func (t *SNIToken) marshal() ([]byte, error) {
 	out = append(out, ts[:]...)
 	out = append(out, byte(len(t.SNI)))
 	out = append(out, t.SNI...)
+	pad := randomPad(32)
+	out = append(out, byte(len(pad)))
+	out = append(out, pad...)
 	return out, nil
 }
 
@@ -296,10 +360,14 @@ func parseSNIToken(b []byte) (*SNIToken, error) {
 	}
 	t.TS = int64(binary.BigEndian.Uint64(p[:8]))
 	l := int(p[8])
-	if len(p) != 9+l {
+	if len(p) < 10+l {
 		return nil, errors.New("ttc/wire: bad sni length")
 	}
-	t.SNI = string(p[9:])
+	t.SNI = string(p[9 : 9+l])
+	pl := int(p[9+l])
+	if len(p) != 10+l+pl {
+		return nil, errors.New("ttc/wire: bad sni padding")
+	}
 	return t, nil
 }
 
@@ -317,12 +385,21 @@ func BuildSNIName(k *psk.Key, t *SNIToken, mask string) (string, error) {
 	}
 	var labels []string
 	enc := b32.EncodeToString(k.Seal(plain))
-	for len(enc) > 63 {
-		labels = append(labels, enc[:63])
-		enc = enc[63:]
-	}
-	if enc != "" {
-		labels = append(labels, enc)
+	for len(enc) > 0 {
+		if len(enc) <= 63 {
+			labels = append(labels, enc)
+			break
+		}
+		var b [1]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		n := 20 + int(b[0])%44 // 20..63
+		if len(enc)-n < 1 {
+			n = len(enc) - 1
+		}
+		labels = append(labels, enc[:n])
+		enc = enc[n:]
 	}
 	name := strings.Join(labels, ".") + "." + mask
 	if len(name) > sniMaxName {
@@ -365,6 +442,7 @@ func OpenSNIName(k *psk.Key, name, mask string) (*SNIToken, error) {
 	if !t.Valid(time.Now()) {
 		return nil, errors.New("ttc/wire: stale sni token")
 	}
+	t.ReplayID = sha256.Sum256(raw)
 	return t, nil
 }
 

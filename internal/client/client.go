@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xywf221/ttc/internal/cover"
 	"github.com/xywf221/ttc/internal/hello"
 	"github.com/xywf221/ttc/internal/psk"
 	"github.com/xywf221/ttc/internal/relay"
@@ -38,12 +39,14 @@ type Config struct {
 	Mode string
 	// TLSMode chooses the camouflage used for TLS streams: sni or obfs.
 	TLSMode string
-	// ServerName is the TTC server's domain. It is the outer TLS SNI and
-	// certificate name for the full tunnel, and the visible SNI suffix for
-	// sni: <token>.<ServerName>. It should match the server's server_name.
+	// ServerName is the TTC server's outer TLS SNI and certificate name for
+	// the full tunnel. It should match the server's certificate.
 	ServerName string
-	PinSHA256  string // optional certificate pin (hex SHA-256)
-	Insecure   bool   // skip certificate verification for the full tunnel
+	// SNIMask is the suffix used by the sni camouflage transport. When empty,
+	// ServerName is used. It must match one of the server's configured masks.
+	SNIMask   string
+	PinSHA256 string // optional certificate pin (hex SHA-256)
+	Insecure  bool   // skip certificate verification for the full tunnel
 
 	Timeout time.Duration
 	// SniffPorts decides which destination ports are inspected for TLS.
@@ -61,7 +64,9 @@ type Config struct {
 // Proxy is a running TTC client.
 type Proxy struct {
 	cfg      Config
-	key      *psk.Key
+	keySNI   *psk.Key
+	keyObfs  *psk.Key
+	keyFull  *psk.Key
 	tls      *tls.Config
 	sniffAll bool
 	sniffSet map[int]struct{}
@@ -98,7 +103,7 @@ func New(cfg Config) (*Proxy, error) {
 			cfg.ServerName = h
 		}
 	}
-	if cfg.TLSMode == "sni" && cfg.ServerName == "" {
+	if cfg.TLSMode == "sni" && cfg.ServerName == "" && cfg.SNIMask == "" {
 		// Nothing to hide the token under: use handshake obfuscation.
 		cfg.TLSMode = "obfs"
 	}
@@ -119,7 +124,15 @@ func New(cfg Config) (*Proxy, error) {
 		return nil, err
 	}
 
-	key, err := psk.Derive(cfg.Password)
+	keySNI, err := psk.DeriveSub(cfg.Password, psk.InfoSNI)
+	if err != nil {
+		return nil, err
+	}
+	keyObfs, err := psk.DeriveSub(cfg.Password, psk.InfoObfs)
+	if err != nil {
+		return nil, err
+	}
+	keyFull, err := psk.DeriveSub(cfg.Password, psk.InfoFull)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +147,9 @@ func New(cfg Config) (*Proxy, error) {
 
 	p := &Proxy{
 		cfg:      cfg,
-		key:      key,
+		keySNI:   keySNI,
+		keyObfs:  keyObfs,
+		keyFull:  keyFull,
 		tls:      tcfg,
 		sniffAll: sniffAll,
 		sniffSet: sniffSet,
@@ -188,6 +203,26 @@ func (p *Proxy) shouldSniff(port int) bool {
 	}
 	_, ok := p.sniffSet[port]
 	return ok
+}
+
+// preflight reports whether the route is known to be full without reading
+// payload bytes. Anything else needs the ClientHello, which a SOCKS or CONNECT
+// client only sends after the local success reply.
+func (p *Proxy) preflight(host string, port int, h hint) bool {
+	if p.cfg.Mode == "full" {
+		return true
+	}
+	if p.cfg.Mode != "auto" || h == hintTunnel {
+		// Camouflage always sniffs; CONNECT is a tunnel hint that needs the
+		// ClientHello for the camouflage frame anyway.
+		return false
+	}
+	key := cacheKey(host, port)
+	if tls, hit := p.cache.get(key); hit {
+		p.log.Debug("sniff cache hit", "target", net.JoinHostPort(host, strconv.Itoa(port)), "tls", tls)
+		return !tls
+	}
+	return !p.shouldSniff(port)
 }
 
 func buildTLSConfig(cfg Config) (*tls.Config, error) {
@@ -266,28 +301,56 @@ func (p *Proxy) handleSOCKS(c net.Conn, br *bufio.Reader) {
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return
 	}
+	if !bytes.Contains(methods, []byte{0}) {
+		_, _ = c.Write([]byte{5, 0xff})
+		return
+	}
 	if _, err := c.Write([]byte{5, 0}); err != nil { // no authentication
 		return
 	}
 
 	req := make([]byte, 4)
-	if _, err := io.ReadFull(br, req); err != nil || req[0] != 5 {
+	if _, err := io.ReadFull(br, req); err != nil || req[0] != 5 || req[2] != 0 {
 		return
 	}
-	if req[1] != 1 { // CONNECT only
+	if req[1] == 3 { // UDP ASSOCIATE
+		if _, _, err := readSocksAddr(br, req[3]); err != nil {
+			return
+		}
+		_ = c.SetReadDeadline(time.Time{})
+		p.handleSOCKSUDP(c)
+		return
+	}
+	if req[1] != 1 { // CONNECT only besides UDP ASSOCIATE
 		_, _ = c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	host, port, err := readSocksAddr(br, req[3])
-	if err != nil {
+	if err != nil || port == 0 {
 		_, _ = c.Write([]byte{5, 8, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	if p.preflight(host, port, hintNone) {
+		_ = c.SetReadDeadline(time.Time{})
+		remote, clientReader, err := p.startFullLogged(host, port, br)
+		if err != nil {
+			_, _ = c.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+			p.log.Debug("socks connect failed", "target", net.JoinHostPort(host, strconv.Itoa(port)), "err", err)
+			return
+		}
+		if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+			_ = remote.Close()
+			return
+		}
+		defer remote.Close()
+		relay.Pipe(c, clientReader, remote)
 		return
 	}
 	if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	p.serve(c, br, host, port, "", hintNone)
+	p.serve(c, br, host, port)
 }
 
 func readSocksAddr(r io.Reader, atyp byte) (string, int, error) {
@@ -310,12 +373,12 @@ func readSocksAddr(r io.Reader, atyp byte) (string, int, error) {
 		if _, err := io.ReadFull(r, l); err != nil {
 			return "", 0, err
 		}
-		if l[0] == 0 {
-			return "", 0, errors.New("ttc-client: empty SOCKS host")
-		}
 		b := make([]byte, int(l[0]))
 		if _, err := io.ReadFull(r, b); err != nil {
 			return "", 0, err
+		}
+		if len(b) == 0 {
+			return "", 0, errors.New("ttc-client: empty SOCKS host")
 		}
 		host = string(b)
 	default:
@@ -325,11 +388,7 @@ func readSocksAddr(r io.Reader, atyp byte) (string, int, error) {
 	if _, err := io.ReadFull(r, pb); err != nil {
 		return "", 0, err
 	}
-	port := int(binary.BigEndian.Uint16(pb))
-	if port == 0 {
-		return "", 0, errors.New("ttc-client: zero port")
-	}
-	return host, port, nil
+	return host, int(binary.BigEndian.Uint16(pb)), nil
 }
 
 func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader) {
@@ -342,12 +401,28 @@ func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader) {
 
 	if req.Method == http.MethodConnect {
 		host, port := splitHostPort(req.Host, 443)
+		if p.preflight(host, port, hintTunnel) {
+			remote, clientReader, err := p.startFullLogged(host, port, br)
+			if err != nil {
+				_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+				p.log.Debug("http connect failed", "target", net.JoinHostPort(host, strconv.Itoa(port)), "err", err)
+				return
+			}
+			if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+				_ = remote.Close()
+				return
+			}
+			defer remote.Close()
+			relay.Pipe(c, clientReader, remote)
+			return
+		}
+		// SNI/obfs selection needs the ClientHello, which a CONNECT client
+		// sends only after the success response. In that case the response
+		// necessarily precedes remote authentication/target establishment.
 		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		// CONNECT is the client telling us this is a tunnel, in practice
-		// HTTPS. Sniff it even when the port is not in the whitelist.
-		p.serve(c, br, host, port, "", hintTunnel)
+		p.serve(c, br, host, port)
 		return
 	}
 
@@ -359,7 +434,8 @@ func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader) {
 
 	req.Header.Del("Proxy-Connection")
 	req.Header.Del("Proxy-Authorization")
-	remote, clientReader, err := p.open(c, br, host, port, "full", hintNone)
+	// HTTP absolute-form requests are plaintext by protocol definition.
+	remote, clientReader, err := p.startFullLogged(host, port, br)
 	if err != nil {
 		_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 		p.log.Debug("http request failed", "target", net.JoinHostPort(host, strconv.Itoa(port)), "err", err)
@@ -371,7 +447,7 @@ func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader) {
 	if err := req.Write(remote); err != nil {
 		return
 	}
-	relay.Pipe(c, clientReader, remote, nil)
+	relay.Pipe(c, clientReader, remote)
 }
 
 func splitHostPort(s string, defPort int) (string, int) {
@@ -391,62 +467,39 @@ const (
 	hintTunnel             // HTTP CONNECT: a tunnel, almost always HTTPS
 )
 
-func (p *Proxy) serve(c net.Conn, br *bufio.Reader, host string, port int, forced string, h hint) {
-	remote, clientReader, err := p.open(c, br, host, port, forced, h)
+func (p *Proxy) serve(c net.Conn, br *bufio.Reader, host string, port int) {
+	remote, clientReader, err := p.open(c, br, host, port)
 	if err != nil {
 		p.log.Debug("tunnel failed", "target", net.JoinHostPort(host, strconv.Itoa(port)), "err", err)
 		return
 	}
 	defer remote.Close()
-	relay.Pipe(c, clientReader, remote, nil)
+	relay.Pipe(c, clientReader, remote)
 }
 
 // open establishes the tunnel and returns the remote side plus the reader
 // that must be used for the client-to-remote direction. Sniffing consumes
 // bytes, so the caller cannot keep using br blindly.
-func (p *Proxy) open(c net.Conn, br *bufio.Reader, host string, port int, forced string, h hint) (net.Conn, io.Reader, error) {
-	mode := forced
-	if mode == "" {
-		mode = p.cfg.Mode
-	}
-	if mode == "" {
-		mode = "auto"
-	}
+func (p *Proxy) open(c net.Conn, br *bufio.Reader, host string, port int) (net.Conn, io.Reader, error) {
+	mode := p.cfg.Mode
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 
-	var rec []byte
-	var ch *hello.ClientHello
-	var prefix []byte
-	var sniffFailed bool
+	rec, ch, sniffFailed := p.sniff(c, br)
 	if mode == "auto" {
-		// The cache remembers destinations that were already classified.
-		// A positive entry bypasses the port whitelist; a negative entry
-		// skips the sniff wait entirely. CONNECT always sniffs because we
-		// need the ClientHello to build the camouflage frame anyway.
 		key := cacheKey(host, port)
-		cachedTLS, cacheHit := p.cache.get(key)
-		needSniff := h == hintTunnel || p.shouldSniff(port)
-		if h != hintTunnel && cacheHit {
-			needSniff = cachedTLS
-			p.log.Debug("sniff cache hit", "target", target, "tls", cachedTLS)
-		}
-		if needSniff {
-			rec, ch, prefix, sniffFailed = p.sniff(c, br)
-			switch {
-			case ch != nil:
-				p.cache.put(key, true)
-			case sniffFailed && cacheHit && cachedTLS:
-				// A destination cached as TLS timed out or broke mid-record.
+		switch {
+		case ch != nil:
+			p.cache.put(key, true)
+		case sniffFailed:
+			// A destination cached as TLS timed out or broke mid-record.
+			if tls, hit := p.cache.get(key); hit && tls {
 				p.cache.del(key)
-			case !sniffFailed:
-				p.cache.put(key, false)
 			}
+		default:
+			p.cache.put(key, false)
 		}
-	} else if mode == "sni" || mode == "obfs" {
-		// Explicit mode: the user asked for TLS, sniff regardless of the port.
-		rec, ch, prefix, sniffFailed = p.sniff(c, br)
 	}
-	fullReader := clientReader(c, br, prefix, sniffFailed)
+	fullReader := clientReader(c, br, rec, sniffFailed)
 
 	if (mode == "sni" || mode == "obfs") && ch == nil {
 		p.log.Debug("no supported ClientHello, using full tunnel", "target", target, "mode", mode)
@@ -506,42 +559,41 @@ func clientReader(c net.Conn, br *bufio.Reader, prefix []byte, failed bool) io.R
 	return io.MultiReader(bytes.NewReader(prefix), bytes.NewReader(extra), c)
 }
 
-// sniff consumes the first TLS record. prefix is everything already read
-// from the client (including a partial record); failed means the reader is
-// not safe to reuse.
-func (p *Proxy) sniff(c net.Conn, br *bufio.Reader) (rec []byte, ch *hello.ClientHello, prefix []byte, failed bool) {
+// sniff consumes the first TLS record. rec is everything read from the client
+// (including a partial record); failed means the reader is not safe to reuse.
+func (p *Proxy) sniff(c net.Conn, br *bufio.Reader) (rec []byte, ch *hello.ClientHello, failed bool) {
 	_ = c.SetReadDeadline(time.Now().Add(p.cfg.SniffTimeout))
 	defer c.SetReadDeadline(time.Time{})
 
 	hdr := make([]byte, 5)
 	n, err := io.ReadFull(br, hdr)
 	if err != nil {
-		return nil, nil, hdr[:n], true
+		return hdr[:n], nil, true
 	}
 	if !hello.LooksTLS(hdr) {
-		return nil, nil, hdr, false
+		return hdr, nil, false
 	}
 	l := int(hdr[3])<<8 | int(hdr[4])
 	if l < 4 || l > hello.MaxRecord {
-		return nil, nil, hdr, false
+		return hdr, nil, false
 	}
-	body := make([]byte, l)
-	m, err := io.ReadFull(br, body)
-	rec = append(hdr, body[:m]...)
+	rec = make([]byte, 5+l)
+	copy(rec, hdr)
+	m, err := io.ReadFull(br, rec[5:])
 	if err != nil {
-		return nil, nil, rec, true
+		return rec[:5+m], nil, true
 	}
 	ch, err = hello.ParseRecord(rec)
 	if err != nil {
-		return nil, nil, rec, false
+		return rec, nil, false
 	}
 	// Camouflage is defined for TLS 1.1, 1.2 and 1.3. Older streams (and
 	// anything unusual) still work, but go through the full tunnel.
 	if !ch.SupportsCamouflage() {
 		p.log.Debug("unsupported tls version, using full tunnel", "version", ch.VersionName())
-		return nil, nil, rec, false
+		return rec, nil, false
 	}
-	return rec, ch, rec, false
+	return rec, ch, false
 }
 
 func (p *Proxy) dialTCP() (net.Conn, error) {
@@ -551,6 +603,11 @@ func (p *Proxy) dialTCP() (net.Conn, error) {
 
 // startFull wraps the stream in real TLS to the server (trojan-style).
 func (p *Proxy) startFull(host string, port int) (net.Conn, error) {
+	return p.startTunnel(wire.ModeFull, host, port)
+}
+
+// startTunnel opens a TLS tunnel and writes a setup block of the given mode.
+func (p *Proxy) startTunnel(mode byte, host string, port int) (net.Conn, error) {
 	raw, err := p.dialTCP()
 	if err != nil {
 		return nil, err
@@ -561,18 +618,34 @@ func (p *Proxy) startFull(host string, port int) (net.Conn, error) {
 		_ = raw.Close()
 		return nil, err
 	}
-	_ = tc.SetDeadline(time.Time{})
+	coverHost := p.tls.ServerName
+	if coverHost == "" {
+		coverHost = "localhost"
+	}
+	if err := cover.Request(tc, coverHost); err != nil {
+		_ = tc.Close()
+		return nil, err
+	}
+	if err := cover.ReadResponse(tc); err != nil {
+		_ = tc.Close()
+		return nil, err
+	}
 
 	setup := &wire.Setup{
-		Mode: wire.ModeFull,
+		Mode: mode,
 		Host: host,
 		Port: port,
 		TS:   time.Now().Unix(),
 	}
-	if err := wire.WriteSetup(tc, p.key, setup); err != nil {
+	if err := wire.WriteSetup(tc, p.keyFull, setup); err != nil {
 		_ = tc.Close()
 		return nil, err
 	}
+	if err := wire.ReadReady(tc); err != nil {
+		_ = tc.Close()
+		return nil, fmt.Errorf("ttc-client: full setup rejected: %w", err)
+	}
+	_ = tc.SetDeadline(time.Time{})
 	return tc, nil
 }
 
@@ -613,8 +686,12 @@ func (p *Proxy) startCamouflage(rec []byte, ch *hello.ClientHello, host string, 
 // SNI travel in a short encrypted token inside the visible name. No extra
 // extension is added, so the record keeps its original shape.
 func (p *Proxy) buildSNI(rec []byte, ch *hello.ClientHello, host string, port int) ([]byte, error) {
-	if p.cfg.ServerName == "" {
-		return nil, errors.New("ttc-client: sni mode without server_name")
+	mask := p.cfg.SNIMask
+	if mask == "" {
+		mask = p.cfg.ServerName
+	}
+	if mask == "" {
+		return nil, errors.New("ttc-client: sni mode without sni_mask or server_name")
 	}
 	tok := &wire.SNIToken{
 		Host:       host,
@@ -623,7 +700,7 @@ func (p *Proxy) buildSNI(rec []byte, ch *hello.ClientHello, host string, port in
 		SNI:        ch.SNI,
 		NoExtBlock: !ch.HasExtensionBlock(),
 	}
-	name, err := wire.BuildSNIName(p.key, tok, p.cfg.ServerName)
+	name, err := wire.BuildSNIName(p.keySNI, tok, mask)
 	if err != nil {
 		return nil, err
 	}
@@ -661,7 +738,7 @@ func (p *Proxy) buildObfs(rec []byte, host string, port int) ([]byte, error) {
 		TS:    time.Now().Unix(),
 		Hello: append([]byte(nil), rec...),
 	}
-	blob, err := wire.Seal(p.key, setup)
+	blob, err := wire.Seal(p.keyObfs, setup)
 	if err != nil {
 		return nil, err
 	}

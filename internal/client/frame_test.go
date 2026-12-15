@@ -74,7 +74,7 @@ func TestBuildSNIFrame(t *testing.T) {
 		t.Fatalf("extension count changed: %d -> %d", extCount, len(mod.Extensions))
 	}
 
-	tok, err := wire.OpenSNIName(p.key, mod.SNI, "mask.example")
+	tok, err := wire.OpenSNIName(p.keySNI, mod.SNI, "mask.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestBuildSNIWithoutExtensions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok, err := wire.OpenSNIName(p.key, mod.SNI, "mask.example")
+	tok, err := wire.OpenSNIName(p.keySNI, mod.SNI, "mask.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestBuildObfsFrame(t *testing.T) {
 	if _, err := hello.ParseRecord(out); err == nil {
 		t.Fatal("obfs frame parses as a ClientHello")
 	}
-	setup, err := wire.Open(p.key, out[6:])
+	setup, err := wire.Open(p.keyObfs, out[6:])
 	if err != nil {
 		t.Fatal(err)
 	}

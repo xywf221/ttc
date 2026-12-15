@@ -1,9 +1,8 @@
 // Package hello parses and rebuilds TLS ClientHello records.
 //
-// TTC only needs two things from a ClientHello: the SNI and the ability to
-// rebuild the record after replacing the SNI and appending a private
-// extension. The rebuild is length-exact: all other fields are copied
-// verbatim from the original bytes.
+// TTC only needs the SNI and the TLS version. The rebuild is length-exact:
+// after the SNI is replaced (or restored), all other fields are copied
+// verbatim, so the peer's handshake transcript still validates.
 package hello
 
 import (
@@ -50,7 +49,6 @@ type ClientHello struct {
 	Compression   []byte
 	Extensions    []Extension
 	SNI           string
-	ALPN          []string
 	// SupportedVersions is the supported_versions list (TLS 1.2 and 1.3).
 	SupportedVersions []uint16
 
@@ -151,7 +149,6 @@ func ParseRecord(b []byte) (*ClientHello, error) {
 	}
 
 	c.parseSNI()
-	c.parseALPN()
 	c.parseSupportedVersions()
 	return c, nil
 }
@@ -178,29 +175,6 @@ func (c *ClientHello) parseSNI() {
 				c.SNI = string(p[:l])
 				return
 			}
-			p = p[l:]
-		}
-	}
-}
-
-func (c *ClientHello) parseALPN() {
-	for _, e := range c.Extensions {
-		if e.Type != ExtALPN || len(e.Data) < 2 {
-			continue
-		}
-		n := int(binary.BigEndian.Uint16(e.Data[:2]))
-		p := e.Data[2:]
-		if n > len(p) {
-			return
-		}
-		p = p[:n]
-		for len(p) >= 1 {
-			l := int(p[0])
-			p = p[1:]
-			if l > len(p) {
-				return
-			}
-			c.ALPN = append(c.ALPN, string(p[:l]))
 			p = p[l:]
 		}
 	}
@@ -266,7 +240,6 @@ func (c *ClientHello) Clone() *ClientHello {
 	n.SessionID = clone(c.SessionID)
 	n.CipherSuites = clone(c.CipherSuites)
 	n.Compression = clone(c.Compression)
-	n.ALPN = append([]string(nil), c.ALPN...)
 	n.SupportedVersions = append([]uint16(nil), c.SupportedVersions...)
 	n.Extensions = make([]Extension, len(c.Extensions))
 	for i, e := range c.Extensions {
@@ -280,8 +253,8 @@ func (c *ClientHello) Clone() *ClientHello {
 // distinction must survive a rewrite for the TLS transcript to stay valid.
 func (c *ClientHello) HasExtensionBlock() bool { return c.hasExtensions }
 
-// DropExtensionBlock removes an empty extensions block.
-func (c *ClientHello) DropExtensionBlock() {
+// dropExtensionBlock removes an empty extensions block.
+func (c *ClientHello) dropExtensionBlock() {
 	if len(c.Extensions) == 0 {
 		c.hasExtensions = false
 	}
@@ -297,7 +270,7 @@ func (c *ClientHello) RestoreSNI(sni string, noExtBlock bool) ([]byte, error) {
 		return nil, err
 	}
 	if sni == "" && noExtBlock {
-		cp.DropExtensionBlock()
+		cp.dropExtensionBlock()
 	}
 	return cp.Marshal()
 }

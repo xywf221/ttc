@@ -10,7 +10,7 @@ import (
 )
 
 func TestSetupRoundTrip(t *testing.T) {
-	key, err := psk.Derive("secret")
+	key, err := psk.DeriveSub("secret", psk.InfoFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,8 +37,8 @@ func TestSetupRoundTrip(t *testing.T) {
 }
 
 func TestWrongKey(t *testing.T) {
-	a, _ := psk.Derive("secret")
-	b, _ := psk.Derive("other")
+	a, _ := psk.DeriveSub("secret", psk.InfoFull)
+	b, _ := psk.DeriveSub("other", psk.InfoFull)
 	blob, err := Seal(a, &Setup{Mode: ModeObfs, Host: "example.com", Port: 443, TS: time.Now().Unix()})
 	if err != nil {
 		t.Fatal(err)
@@ -49,20 +49,24 @@ func TestWrongKey(t *testing.T) {
 }
 
 func TestStaleSetup(t *testing.T) {
-	key, _ := psk.Derive("secret")
+	key, _ := psk.DeriveSub("secret", psk.InfoFull)
 	blob, _ := Seal(key, &Setup{Mode: ModeFull, Host: "example.com", Port: 443, TS: time.Now().Add(-time.Hour).Unix()})
 	if _, err := Open(key, blob); err == nil {
 		t.Fatal("stale setup accepted")
 	}
 }
 
-func TestReadWriteSetup(t *testing.T) {
-	key, _ := psk.Derive("secret")
+func TestWriteSetupBlob(t *testing.T) {
+	key, _ := psk.DeriveSub("secret", psk.InfoFull)
 	var buf bytes.Buffer
 	if err := WriteSetup(&buf, key, &Setup{Mode: ModeFull, Host: "example.com", Port: 443, TS: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ReadSetup(&buf, key)
+	blob, err := ReadSetupBlob(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Open(key, blob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +75,21 @@ func TestReadWriteSetup(t *testing.T) {
 	}
 }
 
+func TestReadyAcknowledgement(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteReady(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReadReady(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReadReady(bytes.NewReader([]byte("bad"))); err == nil {
+		t.Fatal("invalid acknowledgement accepted")
+	}
+}
+
 func TestSNINameRoundTrip(t *testing.T) {
-	key, _ := psk.Derive("secret")
+	key, _ := psk.DeriveSub("secret", psk.InfoSNI)
 	tok := &SNIToken{
 		Host: "target.example",
 		Port: 8443,
@@ -103,8 +120,32 @@ func TestSNINameRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSNIReplayIDIsIndependentOfMask(t *testing.T) {
+	key, _ := psk.DeriveSub("secret", psk.InfoSNI)
+	name, err := BuildSNIName(key, &SNIToken{
+		Host: "target.example",
+		Port: 443,
+		TS:   time.Now().Unix(),
+	}, "one.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewrapped := strings.TrimSuffix(name, ".one.example") + ".two.example"
+	first, err := OpenSNIName(key, name, "one.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := OpenSNIName(key, rewrapped, "two.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ReplayID != second.ReplayID {
+		t.Fatal("re-wrapped SNI token received a different replay identity")
+	}
+}
+
 func TestSNINameCaseInsensitive(t *testing.T) {
-	key, _ := psk.Derive("secret")
+	key, _ := psk.DeriveSub("secret", psk.InfoSNI)
 	name, err := BuildSNIName(key, &SNIToken{Host: "1.2.3.4", Port: 443, TS: time.Now().Unix()}, "www.Mask.Test")
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +156,7 @@ func TestSNINameCaseInsensitive(t *testing.T) {
 }
 
 func TestSNINameRejects(t *testing.T) {
-	key, _ := psk.Derive("secret")
+	key, _ := psk.DeriveSub("secret", psk.InfoSNI)
 	name, err := BuildSNIName(key, &SNIToken{Host: "1.2.3.4", Port: 443, TS: time.Now().Unix(), SNI: "a.example"}, "www.mask.test")
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +164,7 @@ func TestSNINameRejects(t *testing.T) {
 	if _, err := OpenSNIName(key, name, "other.example"); err == nil {
 		t.Fatal("wrong mask accepted")
 	}
-	other, _ := psk.Derive("other")
+	other, _ := psk.DeriveSub("other", psk.InfoSNI)
 	if _, err := OpenSNIName(other, name, "www.mask.test"); err == nil {
 		t.Fatal("wrong key accepted")
 	}
@@ -134,5 +175,28 @@ func TestSNINameRejects(t *testing.T) {
 	long := &SNIToken{Host: "target.example", Port: 443, TS: time.Now().Unix(), SNI: strings.Repeat("a", 250)}
 	if _, err := BuildSNIName(key, long, "www.mask.test"); err == nil {
 		t.Fatal("oversized name accepted")
+	}
+}
+
+func TestTimestampBoundaries(t *testing.T) {
+	now := time.Unix(1000, 0)
+	skew := int64(MaxSkew / time.Second)
+	for _, tc := range []struct {
+		ts   int64
+		want bool
+	}{
+		{now.Unix(), true},
+		{now.Unix() - skew, true},
+		{now.Unix() + skew, true},
+		{now.Unix() - skew - 1, false},
+		{now.Unix() + skew + 1, false},
+		{-1 << 63, false},
+		{1<<63 - 1, false},
+	} {
+		setup := &Setup{TS: tc.ts}
+		token := &SNIToken{TS: tc.ts}
+		if setup.Valid(now) != tc.want || token.Valid(now) != tc.want {
+			t.Fatalf("timestamp %d: setup=%v token=%v want=%v", tc.ts, setup.Valid(now), token.Valid(now), tc.want)
+		}
 	}
 }
