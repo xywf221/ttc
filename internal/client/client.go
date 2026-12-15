@@ -276,22 +276,34 @@ func (p *Proxy) Serve(l net.Listener) error {
 func (p *Proxy) handleConn(c net.Conn) {
 	defer c.Close()
 	br := bufio.NewReaderSize(c, 64*1024)
+	start := time.Now()
 
 	_ = c.SetReadDeadline(time.Now().Add(p.cfg.Timeout))
 	first, err := br.Peek(1)
 	_ = c.SetReadDeadline(time.Time{})
 	if err != nil {
+		p.log.Debug("connection peek failed", "client", c.RemoteAddr(), "err", err)
 		return
 	}
 	switch {
 	case first[0] == 5:
-		p.handleSOCKS(c, br)
+		p.handleSOCKS(c, br, start)
 	case first[0] >= 'A' && first[0] <= 'Z':
-		p.handleHTTP(c, br)
+		p.handleHTTP(c, br, start)
+	default:
+		p.log.Debug("unrecognized protocol", "client", c.RemoteAddr(), "first", first[0])
 	}
 }
 
-func (p *Proxy) handleSOCKS(c net.Conn, br *bufio.Reader) {
+// pipe relays a client connection and logs its lifetime at debug level.
+func (p *Proxy) pipe(c net.Conn, cr io.Reader, remote net.Conn, start time.Time, proto, target string) {
+	p.log.Debug("connection open", "proto", proto, "target", target, "client", c.RemoteAddr())
+	relay.Pipe(c, cr, remote)
+	p.log.Debug("connection closed", "proto", proto, "target", target,
+		"client", c.RemoteAddr(), "elapsed", time.Since(start).Round(time.Millisecond))
+}
+
+func (p *Proxy) handleSOCKS(c net.Conn, br *bufio.Reader, start time.Time) {
 	_ = c.SetReadDeadline(time.Now().Add(p.cfg.Timeout))
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(br, hdr); err != nil || hdr[0] != 5 {
@@ -318,6 +330,7 @@ func (p *Proxy) handleSOCKS(c net.Conn, br *bufio.Reader) {
 			return
 		}
 		_ = c.SetReadDeadline(time.Time{})
+		p.log.Debug("udp associate", "client", c.RemoteAddr())
 		p.handleSOCKSUDP(c)
 		return
 	}
@@ -343,14 +356,14 @@ func (p *Proxy) handleSOCKS(c net.Conn, br *bufio.Reader) {
 			return
 		}
 		defer remote.Close()
-		relay.Pipe(c, clientReader, remote)
+		p.pipe(c, clientReader, remote, start, "socks", net.JoinHostPort(host, strconv.Itoa(port)))
 		return
 	}
 	if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	p.serve(c, br, host, port)
+	p.serve(c, br, host, port, start, "socks")
 }
 
 func readSocksAddr(r io.Reader, atyp byte) (string, int, error) {
@@ -391,7 +404,7 @@ func readSocksAddr(r io.Reader, atyp byte) (string, int, error) {
 	return host, int(binary.BigEndian.Uint16(pb)), nil
 }
 
-func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader) {
+func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader, start time.Time) {
 	_ = c.SetReadDeadline(time.Now().Add(p.cfg.Timeout))
 	req, err := http.ReadRequest(br)
 	_ = c.SetReadDeadline(time.Time{})
@@ -413,7 +426,7 @@ func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader) {
 				return
 			}
 			defer remote.Close()
-			relay.Pipe(c, clientReader, remote)
+			p.pipe(c, clientReader, remote, start, "connect", net.JoinHostPort(host, strconv.Itoa(port)))
 			return
 		}
 		// SNI/obfs selection needs the ClientHello, which a CONNECT client
@@ -422,7 +435,7 @@ func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader) {
 		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		p.serve(c, br, host, port)
+		p.serve(c, br, host, port, start, "connect")
 		return
 	}
 
@@ -447,7 +460,7 @@ func (p *Proxy) handleHTTP(c net.Conn, br *bufio.Reader) {
 	if err := req.Write(remote); err != nil {
 		return
 	}
-	relay.Pipe(c, clientReader, remote)
+	p.pipe(c, clientReader, remote, start, "http", net.JoinHostPort(host, strconv.Itoa(port)))
 }
 
 func splitHostPort(s string, defPort int) (string, int) {
@@ -467,14 +480,14 @@ const (
 	hintTunnel             // HTTP CONNECT: a tunnel, almost always HTTPS
 )
 
-func (p *Proxy) serve(c net.Conn, br *bufio.Reader, host string, port int) {
+func (p *Proxy) serve(c net.Conn, br *bufio.Reader, host string, port int, start time.Time, proto string) {
 	remote, clientReader, err := p.open(c, br, host, port)
 	if err != nil {
 		p.log.Debug("tunnel failed", "target", net.JoinHostPort(host, strconv.Itoa(port)), "err", err)
 		return
 	}
 	defer remote.Close()
-	relay.Pipe(c, clientReader, remote)
+	p.pipe(c, clientReader, remote, start, proto, net.JoinHostPort(host, strconv.Itoa(port)))
 }
 
 // open establishes the tunnel and returns the remote side plus the reader
